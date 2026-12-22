@@ -158,7 +158,7 @@ impl Alerts {
 }
 
 /// One desktop notification per batch, so a burst doesn't flood the screen.
-fn notify(msgs: &[String]) {
+pub(crate) fn notify(msgs: &[String]) {
     let (title, body) = match msgs {
         [one] => ("Alfa Manager".to_string(), one.clone()),
         many => {

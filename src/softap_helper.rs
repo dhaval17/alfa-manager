@@ -65,6 +65,12 @@ pub enum Cmd {
     /// Disconnect and refuse it from now on.
     Block(Mac),
     Unblock(Mac),
+    /// Ask before letting devices in (on) or let everyone in (off).
+    Approval(bool),
+    /// Let a waiting device in (or pre-approve its next try).
+    Approve(Mac),
+    /// Turn a waiting device away.
+    Deny(Mac),
     Quit,
 }
 
@@ -75,6 +81,9 @@ impl Cmd {
             Self::Kick(m) => format!("kick {}\n", format_mac(m)),
             Self::Block(m) => format!("block {}\n", format_mac(m)),
             Self::Unblock(m) => format!("unblock {}\n", format_mac(m)),
+            Self::Approval(on) => format!("approval {}\n", if *on { "on" } else { "off" }),
+            Self::Approve(m) => format!("approve {}\n", format_mac(m)),
+            Self::Deny(m) => format!("deny {}\n", format_mac(m)),
             Self::Quit => "quit\n".into(),
         }
     }
@@ -88,6 +97,10 @@ impl Cmd {
             ["kick", m] => Ok(Self::Kick(mac(m)?)),
             ["block", m] => Ok(Self::Block(mac(m)?)),
             ["unblock", m] => Ok(Self::Unblock(mac(m)?)),
+            ["approval", "on"] => Ok(Self::Approval(true)),
+            ["approval", "off"] => Ok(Self::Approval(false)),
+            ["approve", m] => Ok(Self::Approve(mac(m)?)),
+            ["deny", m] => Ok(Self::Deny(mac(m)?)),
             ["quit"] => Ok(Self::Quit),
             _ => Err(format!("unknown command `{line}`")),
         }
@@ -95,9 +108,27 @@ impl Cmd {
 }
 
 /// Check the helper's arguments (it runs as root, so trust nothing).
-pub fn parse_args(args: &[String]) -> Result<(String, u32, bool, Vec<u8>), String> {
-    let [iface, freq, internet, ssid] = args else {
-        return Err("usage: softap <iface> <freq> <on|off> <network name>".into());
+/// Validated start arguments.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Args {
+    pub iface: String,
+    pub freq: u32,
+    pub internet: bool,
+    pub approval: bool,
+    pub ssid: Vec<u8>,
+}
+
+pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    let [iface, freq, internet, approval, ssid] = args else {
+        return Err(
+            "usage: softap <iface> <freq> <internet on|off> <approval on|off> <network name>"
+                .into(),
+        );
+    };
+    let on_off = |v: &str, what: &str| match v {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{what} must be on or off")),
     };
     let iface = crate::privileged::check_iface(iface)?;
     let freq: u32 = freq
@@ -105,16 +136,19 @@ pub fn parse_args(args: &[String]) -> Result<(String, u32, bool, Vec<u8>), Strin
         .ok()
         .filter(|f| (2412..=2484).contains(f) && channel_from_freq(*f).is_some())
         .ok_or("frequency must be a 2.4 GHz channel in MHz")?;
-    let internet = match internet.as_str() {
-        "on" => true,
-        "off" => false,
-        _ => return Err("internet must be on or off".into()),
-    };
+    let internet = on_off(internet, "internet")?;
+    let approval = on_off(approval, "approval")?;
     let ssid = crate::privileged::check_ssid(ssid)?;
     if ssid.trim().is_empty() {
         return Err("network name can't be blank".into());
     }
-    Ok((iface, freq, internet, ssid.into_bytes()))
+    Ok(Args {
+        iface,
+        freq,
+        internet,
+        approval,
+        ssid: ssid.into_bytes(),
+    })
 }
 
 /// Status line for an engine event.
@@ -123,6 +157,7 @@ pub fn event_line(e: &Event) -> String {
     match e {
         Event::Probe { mac, dbm: d } => format!("probe {} {}", format_mac(mac), dbm(d)),
         Event::Auth { mac, dbm: d } => format!("auth {} {}", format_mac(mac), dbm(d)),
+        Event::Pending { mac, dbm: d } => format!("pending {} {}", format_mac(mac), dbm(d)),
         Event::Joined { mac, dbm: d, aid } => {
             format!("joined {} {} {aid}", format_mac(mac), dbm(d))
         }
@@ -156,7 +191,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
-    let (iface, freq, internet, ssid) = match parse_args(args) {
+    let a = match parse_args(args) {
         Ok(a) => a,
         Err(e) => {
             status!("error {e}");
@@ -172,7 +207,7 @@ pub fn run(args: &[String]) -> ExitCode {
             );
         }
     }
-    match session(&iface, freq, internet, ssid) {
+    match session(&a.iface, a.freq, a.internet, a.approval, a.ssid) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             status!("error {e}");
@@ -211,13 +246,24 @@ impl Drop for Cleanup {
     }
 }
 
-fn session(ifname: &str, freq: u32, internet: bool, ssid: Vec<u8>) -> io::Result<()> {
+fn session(
+    ifname: &str,
+    freq: u32,
+    internet: bool,
+    approval: bool,
+    ssid: Vec<u8>,
+) -> io::Result<()> {
     let mut nl = Nl80211::connect()?;
     let iface = nl
         .interfaces()?
         .into_iter()
         .find(|i| i.name == ifname)
         .ok_or_else(|| io::Error::other(format!("{ifname} is not a wireless interface")))?;
+    if !crate::device::InterfaceInfo::from_nl(&iface).is_rtl8187() {
+        return Err(io::Error::other(
+            "the soft AP runs only on the Alfa AWUS036H (rtl8187 driver)",
+        ));
+    }
     if iface.iftype != IfType::Monitor {
         return Err(io::Error::other(format!(
             "{ifname} must be in monitor mode first"
@@ -268,9 +314,11 @@ fn session(ifname: &str, freq: u32, internet: bool, ssid: Vec<u8>) -> io::Result
         },
         Instant::now(),
     );
+    engine.set_approval(approval);
     let gw = GATEWAY.map(|b| b.to_string()).join(".");
     status!("ready {} {gw}", format_mac(&bssid));
     status!("internet {}", if cleanup.internet { "on" } else { "off" });
+    status!("approval {}", if approval { "on" } else { "off" });
 
     let mut trace = Trace::new(bssid);
     let mut line_buf = Vec::new();
@@ -286,7 +334,8 @@ fn session(ifname: &str, freq: u32, internet: bool, ssid: Vec<u8>) -> io::Result
         }
         let now = Instant::now();
         let wait = next_beacon.min(next_tick).saturating_duration_since(now);
-        let ready = poll_ready(&[sock.as_raw_fd(), tap.as_raw_fd(), 0], wait)?;
+        let ready = poll_ready(&[sock.as_raw_fd(), tap.as_raw_fd(), 0], wait)
+            .map_err(|e| crate::rawio::explain_radio_loss(ifname, iface.ifindex, e))?;
         let mut outs = Vec::new();
 
         if ready[0] {
@@ -349,6 +398,12 @@ fn session(ifname: &str, freq: u32, internet: bool, ssid: Vec<u8>) -> io::Result
                     Ok(Cmd::Kick(m)) => outs.extend(engine.kick(m, false)),
                     Ok(Cmd::Block(m)) => outs.extend(engine.kick(m, true)),
                     Ok(Cmd::Unblock(m)) => engine.unblock(&m),
+                    Ok(Cmd::Approval(on)) => {
+                        outs.extend(engine.set_approval(on));
+                        status!("approval {}", if on { "on" } else { "off" });
+                    }
+                    Ok(Cmd::Approve(m)) => outs.extend(engine.approve(m)),
+                    Ok(Cmd::Deny(m)) => outs.extend(engine.deny(m)),
                     Err(e) => status!("warn {e}"),
                 }
             }
@@ -755,16 +810,26 @@ mod tests {
 
     #[test]
     fn args_are_checked() {
-        let ok = parse_args(&s(&["wlan0", "2437", "on", "my lab"])).unwrap();
-        assert_eq!(ok, ("wlan0".into(), 2437, true, b"my lab".to_vec()));
+        let ok = parse_args(&s(&["wlan0", "2437", "on", "off", "my lab"])).unwrap();
+        assert_eq!(
+            ok,
+            Args {
+                iface: "wlan0".into(),
+                freq: 2437,
+                internet: true,
+                approval: false,
+                ssid: b"my lab".to_vec()
+            }
+        );
         for bad in [
-            &["wlan0", "5180", "on", "x"][..], // not 2.4 GHz
-            &["wlan0", "2413", "on", "x"],
-            &["wlan0", "2437", "yes", "x"],
-            &["wlan0", "2437", "on", "   "],
-            &["wlan0", "2437", "on", &"n".repeat(33)],
-            &["../x", "2437", "on", "x"],
-            &["wlan0", "2437", "on"],
+            &["wlan0", "5180", "on", "on", "x"][..], // not 2.4 GHz
+            &["wlan0", "2413", "on", "on", "x"],
+            &["wlan0", "2437", "yes", "on", "x"],
+            &["wlan0", "2437", "on", "maybe", "x"],
+            &["wlan0", "2437", "on", "on", "   "],
+            &["wlan0", "2437", "on", "on", &"n".repeat(33)],
+            &["../x", "2437", "on", "on", "x"],
+            &["wlan0", "2437", "on", "x"],
         ] {
             assert!(parse_args(&s(bad)).is_err(), "accepted {bad:?}");
         }
@@ -779,6 +844,10 @@ mod tests {
             Cmd::Kick(m),
             Cmd::Block(m),
             Cmd::Unblock(m),
+            Cmd::Approval(true),
+            Cmd::Approval(false),
+            Cmd::Approve(m),
+            Cmd::Deny(m),
             Cmd::Quit,
         ] {
             assert_eq!(Cmd::parse(c.to_line().trim()), Ok(c.clone()));
@@ -788,6 +857,9 @@ mod tests {
             "kick",
             "kick zz:zz",
             "block 1 2",
+            "approve",
+            "approval maybe",
+            "deny 1",
             "rm -rf /",
             "",
         ] {

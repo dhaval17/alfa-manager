@@ -59,6 +59,9 @@ impl Status {
 pub struct Snapshot {
     pub interfaces: Vec<InterfaceInfo>,
     pub selected: Option<String>,
+    /// The card the user chose, while it's missing (unplugged / USB reset);
+    /// `selected` is a stand-in until it comes back.
+    pub waiting_for: Option<String>,
     pub aps: Vec<AccessPoint>,
     /// When the AP list was last read from the kernel.
     pub refreshed: Option<Instant>,
@@ -98,7 +101,8 @@ pub fn spawn(
         .spawn(move || {
             Worker {
                 nl: None,
-                selected: initial_iface,
+                selected: initial_iface.clone(),
+                wanted: initial_iface,
                 auto_scan,
                 scan_requested: true, // scan once right away
                 last_scan: None,
@@ -120,6 +124,9 @@ pub fn spawn(
 struct Worker {
     nl: Option<Nl80211>,
     selected: Option<String>,
+    /// The card the user chose (or the first default): returned to whenever
+    /// it's present, so a brief USB dropout doesn't strand us on another card.
+    wanted: Option<String>,
     auto_scan: Option<Duration>,
     scan_requested: bool,
     last_scan: Option<Instant>,
@@ -156,6 +163,7 @@ impl Worker {
     fn apply(&mut self, cmd: Command) {
         match cmd {
             Command::SelectInterface(name) => {
+                self.wanted = Some(name.clone());
                 self.selected = Some(name);
                 self.scan_requested = true;
                 self.scan = None;
@@ -223,13 +231,16 @@ impl Worker {
                 return snap;
             }
         };
-        if !interfaces
-            .iter()
-            .any(|i| Some(&i.name) == self.selected.as_ref())
-        {
-            // First run, or the chosen adapter was unplugged.
-            self.selected = device::pick_default(&interfaces).map(|i| i.name.clone());
+        let names: Vec<&str> = interfaces.iter().map(|i| i.name.as_str()).collect();
+        let default = device::pick_default(&interfaces).map(|i| i.name.clone());
+        let before = self.selected.clone();
+        let (selected, wanted) = choose(self.selected.take(), self.wanted.take(), &names, default);
+        if selected != before {
+            self.scan_requested = true; // a different card: scan it now
         }
+        self.selected = selected;
+        self.wanted = wanted;
+        snap.waiting_for = self.wanted.clone().filter(|w| !names.contains(&w.as_str()));
         snap.interfaces = interfaces;
         snap.selected = self.selected.clone();
 
@@ -271,6 +282,24 @@ impl Worker {
         }
         snap
     }
+}
+
+/// Which card to show: the wanted one whenever it's present; otherwise keep
+/// the current one, or fall back to the default. The first default becomes
+/// the wanted card.
+fn choose(
+    selected: Option<String>,
+    wanted: Option<String>,
+    present: &[&str],
+    default: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let here = |n: &Option<String>| n.as_deref().is_some_and(|n| present.contains(&n));
+    if here(&wanted) {
+        return (wanted.clone(), wanted);
+    }
+    let selected = if here(&selected) { selected } else { default };
+    let wanted = wanted.or_else(|| selected.clone());
+    (selected, wanted)
 }
 
 fn request_scan(nl: &mut Nl80211, iface: &InterfaceInfo, freqs: &[u32]) -> Status {
@@ -324,4 +353,43 @@ fn explain(iface: &InterfaceInfo, what: &str, e: &io::Error) -> String {
     };
     let hint = hint.replace("<if>", &iface.name);
     format!("Could not {what} on {}: {e}{hint}", iface.name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn o(s: &str) -> Option<String> {
+        Some(s.to_string())
+    }
+
+    #[test]
+    fn returns_to_the_chosen_card_after_a_dropout() {
+        // First run: the default (the Alfa) becomes the wanted card.
+        let (sel, want) = choose(None, None, &["alfa", "tplink"], o("alfa"));
+        assert_eq!(
+            (sel.as_deref(), want.as_deref()),
+            (Some("alfa"), Some("alfa"))
+        );
+        // The Alfa drops off USB: show the other card, keep wanting the Alfa.
+        let (sel, want) = choose(sel, want, &["tplink"], o("tplink"));
+        assert_eq!(
+            (sel.as_deref(), want.as_deref()),
+            (Some("tplink"), Some("alfa"))
+        );
+        // It's back: switch back by itself.
+        let (sel, want) = choose(sel, want, &["alfa", "tplink"], o("alfa"));
+        assert_eq!(
+            (sel.as_deref(), want.as_deref()),
+            (Some("alfa"), Some("alfa"))
+        );
+        // The user picks the other card on purpose: that sticks.
+        let (sel, want) = choose(o("tplink"), o("tplink"), &["alfa", "tplink"], o("alfa"));
+        assert_eq!(
+            (sel.as_deref(), want.as_deref()),
+            (Some("tplink"), Some("tplink"))
+        );
+        // Nothing at all.
+        assert_eq!(choose(None, o("alfa"), &[], None), (None, o("alfa")));
+    }
 }

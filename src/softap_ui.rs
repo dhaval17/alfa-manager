@@ -35,11 +35,15 @@ pub struct SoftApView {
     share: bool,
     /// Save a troubleshooting capture + log of the next run.
     debug: bool,
+    /// Ask before letting each device use the network.
+    approval: bool,
     tab: Tab,
     /// Device history kept across runs (this app session).
     saved: Tracker,
     /// Internet state the user asked for, until the helper confirms it.
     internet_wanted: Option<bool>,
+    /// Approval setting the user asked for, until the helper confirms it.
+    approval_wanted: Option<bool>,
     note: Option<(String, bool)>,
 }
 
@@ -52,9 +56,11 @@ impl Default for SoftApView {
             freq: 2437,
             share: true,
             debug: false,
+            approval: true,
             tab: Tab::Connected,
             saved: Tracker::default(),
             internet_wanted: None,
+            approval_wanted: None,
             note: None,
         }
     }
@@ -66,6 +72,8 @@ struct View {
     gateway: Option<String>,
     bssid: Option<frames::Mac>,
     internet: Option<bool>,
+    approval: Option<bool>,
+    pending: Vec<Device>,
     warning: Option<String>,
     up: Duration,
     connected: Vec<Device>,
@@ -89,6 +97,7 @@ impl SoftApView {
             drop(ap);
         }
         self.internet_wanted = None;
+        self.approval_wanted = None;
     }
 
     pub fn ui(
@@ -213,6 +222,16 @@ impl SoftApView {
                     "Share this laptop's internet (can be switched later)",
                 );
                 ui.end_row();
+                ui.label("Approval");
+                ui.checkbox(
+                    &mut self.approval,
+                    "Ask me to approve every device before it can use the network",
+                )
+                .on_hover_text(
+                    "Devices can associate but get no address or traffic until you click \
+                     Approve. Each approval lasts until that device disconnects.",
+                );
+                ui.end_row();
             ui.label("Troubleshooting");
             ui.checkbox(&mut self.debug, "Save a capture of the handshakes and a log to ~/alfa-captures")
                 .on_hover_text(
@@ -240,12 +259,14 @@ impl SoftApView {
                 &name,
                 self.freq,
                 self.share,
+                self.approval,
                 std::mem::take(&mut self.saved),
                 self.debug,
             ) {
                 Ok(ap) => {
                     self.ap = Some(ap);
                     self.internet_wanted = Some(self.share);
+                    self.approval_wanted = Some(self.approval);
                     self.note = None;
                 }
                 Err(e) => self.note = Some((format!("Could not start: {e}"), true)),
@@ -328,6 +349,31 @@ impl SoftApView {
                 ui.spinner();
                 ui.label(RichText::new("applying...").weak());
             }
+
+            ui.separator();
+            let asking = v.approval.unwrap_or(false);
+            let (label, color) = if asking {
+                ("Approval: ON", GREEN)
+            } else {
+                ("Approval: OFF", ui.visuals().weak_text_color())
+            };
+            let waiting = self.approval_wanted.is_some_and(|w| Some(w) != v.approval);
+            let btn = ui
+                .add_enabled(
+                    !waiting,
+                    egui::Button::new(RichText::new(label).strong().color(color)),
+                )
+                .on_hover_text(
+                    "On: every device waits for your approval before it can use the network. \
+                     Off: anyone can join (and anyone waiting is let in).",
+                );
+            if btn.clicked() {
+                self.approval_wanted = Some(!asking);
+                cmds.push(Cmd::Approval(!asking));
+            }
+            if waiting {
+                ui.spinner();
+            }
         });
         if let Some(w) = &v.warning {
             ui.label(RichText::new(w).color(ORANGE));
@@ -341,6 +387,11 @@ impl SoftApView {
                 .small()
                 .weak(),
             );
+        }
+
+        if !v.pending.is_empty() {
+            ui.add_space(6.0);
+            pending_panel(ui, &v.pending, &mut cmds);
         }
 
         ui.add_space(6.0);
@@ -435,6 +486,8 @@ fn snapshot(ap: &SoftAp) -> View {
         gateway: g.gateway.clone(),
         bssid: g.bssid,
         internet: g.internet,
+        approval: g.approval,
+        pending: g.tracker.pending(),
         warning: g.warning.clone(),
         up: g.started.elapsed(),
         connected: g.tracker.connected(),
@@ -556,6 +609,73 @@ fn device_table(
     });
 }
 
+/// Devices waiting at the door, with Approve / Deny / Block.
+fn pending_panel(ui: &mut Ui, list: &[Device], cmds: &mut Vec<Cmd>) {
+    egui::Frame::new()
+        .stroke(Stroke::new(1.5, ORANGE))
+        .corner_radius(4.0)
+        .inner_margin(8.0)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("Waiting for your approval ({})", list.len()))
+                    .strong()
+                    .color(ORANGE),
+            );
+            egui::Grid::new("softap_pending")
+                .num_columns(4)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    for d in list {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(d.name()).strong());
+                            let mut sub = format_mac(&d.mac);
+                            if frames::is_local(&d.mac) {
+                                sub.push_str("  (private MAC)");
+                            }
+                            ui.label(RichText::new(sub).monospace().small().weak());
+                        });
+                        ui.label(d.dbm.map_or("-".into(), |x| format!("{x} dBm")));
+                        let status = match (d.state, d.waiting_since, d.preapproved) {
+                            (DevState::Pending, Some(t), _) => {
+                                let s = t.elapsed().as_secs();
+                                format!("waiting {}:{:02}", s / 60, s % 60)
+                            }
+                            (_, _, true) => "approved: it gets in on its next try".into(),
+                            _ => {
+                                "gave up waiting: approve it and it gets in on its next try".into()
+                            }
+                        };
+                        ui.label(status);
+                        ui.horizontal(|ui| {
+                            if !d.preapproved
+                                && ui
+                                    .button(RichText::new("✔ Approve").color(GREEN))
+                                    .on_hover_text("Let it use the network until it disconnects")
+                                    .clicked()
+                            {
+                                cmds.push(Cmd::Approve(d.mac));
+                            }
+                            if ui
+                                .button("Deny")
+                                .on_hover_text("Turn it away this time")
+                                .clicked()
+                            {
+                                cmds.push(Cmd::Deny(d.mac));
+                            }
+                            if ui
+                                .button("Block")
+                                .on_hover_text("Turn it away, now and every time")
+                                .clicked()
+                            {
+                                cmds.push(Cmd::Block(d.mac));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
 fn status_text(d: &Device, tab: Tab) -> String {
     let since = |t: SystemTime| {
         let mins = t.elapsed().unwrap_or_default().as_secs() / 60;
@@ -567,6 +687,7 @@ fn status_text(d: &Device, tab: Tab) -> String {
             None => "connected".into(),
         },
         (_, DevState::Looking) => "looking for this network".into(),
+        (_, DevState::Pending) => "waiting for your approval".into(),
         (_, DevState::Joining) => format!("joining (attempt {})", d.attempts),
         (_, DevState::Refused) => format!("refused: {}", d.note.as_deref().unwrap_or("?")),
         (_, DevState::Left) => format!(

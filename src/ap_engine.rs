@@ -18,6 +18,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_REPORT_GAP: Duration = Duration::from_secs(5);
 const DEAUTH_GAP: Duration = Duration::from_secs(1);
+/// How long a device may wait for approval before it's sent away.
+const HOLD_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Transmit rates in 500 kb/s units (as radiotap wants them).
 pub const RATE_MGMT: u8 = 2; // 1 Mb/s: every device hears it
@@ -44,6 +46,11 @@ pub enum Event {
     },
     /// A device passed (open) authentication: it's about to join.
     Auth {
+        mac: Mac,
+        dbm: Option<i8>,
+    },
+    /// Associated, but held until the user approves it (no traffic passes).
+    Pending {
         mac: Mac,
         dbm: Option<i8>,
     },
@@ -90,6 +97,9 @@ pub struct StaStats {
 
 struct Sta {
     associated: bool,
+    /// Associated but waiting for approval: its traffic is dropped.
+    held: bool,
+    held_since: Instant,
     aid: u16,
     last_seen: Instant,
     last_seq: Option<u16>,
@@ -106,6 +116,10 @@ pub struct Engine {
     deauthed: HashMap<Mac, Instant>,
     /// Last management sequence number per device, to spot retransmissions.
     mgmt_seq: HashMap<Mac, u16>,
+    /// Ask before letting devices use the network.
+    approval: bool,
+    /// Approved for their current (or next) connection only.
+    approved: HashSet<Mac>,
 }
 
 impl Engine {
@@ -119,6 +133,8 @@ impl Engine {
             probe_reported: HashMap::new(),
             deauthed: HashMap::new(),
             mgmt_seq: HashMap::new(),
+            approval: false,
+            approved: HashSet::new(),
         }
     }
 
@@ -255,6 +271,8 @@ impl Engine {
                     None => {
                         let entry = self.stas.entry(sta).or_insert(Sta {
                             associated: false,
+                            held: false,
+                            held_since: now,
                             aid: 0,
                             last_seen: now,
                             last_seq: None,
@@ -305,6 +323,8 @@ impl Engine {
                     None => {
                         let s = self.stas.entry(sta).or_insert(Sta {
                             associated: false,
+                            held: false,
+                            held_since: now,
                             aid,
                             last_seen: now,
                             last_seq: None,
@@ -316,19 +336,32 @@ impl Engine {
                         s.last_seen = now;
                         s.stats.dbm = dbm.or(s.stats.dbm);
                         if !rejoin {
-                            out.push(Out::Event(Event::Joined { mac: sta, dbm, aid }));
+                            // Every new connection needs approval (when it's on),
+                            // unless the user approved this device in advance.
+                            if self.approval && !self.approved.contains(&sta) {
+                                s.held = true;
+                                s.held_since = now;
+                                out.push(Out::Event(Event::Pending { mac: sta, dbm }));
+                            } else {
+                                s.held = false;
+                                out.push(Out::Event(Event::Joined { mac: sta, dbm, aid }));
+                            }
                         }
                     }
                 }
             }
             Kind::Deauth | Kind::Disassoc if f.addr1 == me => {
                 if let Some(sta) = f.addr2
-                    && self.stas.remove(&sta).is_some_and(|s| s.associated)
+                    && let Some(s) = self.stas.remove(&sta)
+                    && s.associated
                 {
-                    out.push(Out::Event(Event::Left {
-                        mac: sta,
-                        why: "left",
-                    }));
+                    let why = if s.held {
+                        "gave up waiting for approval"
+                    } else {
+                        self.approved.remove(&sta); // next time: ask again
+                        "left"
+                    };
+                    out.push(Out::Event(Event::Left { mac: sta, why }));
                 }
             }
             Kind::Data if f.to_ds && !f.from_ds && f.addr1 == me => {
@@ -387,6 +420,9 @@ impl Engine {
         let s = self.stas.get_mut(&sta).expect("associated");
         s.last_seen = now;
         s.stats.dbm = dbm.or(s.stats.dbm);
+        if s.held {
+            return; // waiting for approval: nothing gets through
+        }
         if retry && seq.is_some() && s.last_seq == seq {
             return; // a retransmission we already handled
         }
@@ -417,7 +453,9 @@ impl Engine {
             let relay = self.data_frame(dst, sta, &body[6..]);
             out.push(Out::Host(eth));
             out.push(Self::air(relay, RATE_MGMT));
-        } else if dst != self.cfg.host && self.stas.get(&dst).is_some_and(|d| d.associated) {
+        } else if dst != self.cfg.host
+            && self.stas.get(&dst).is_some_and(|d| d.associated && !d.held)
+        {
             let frame = self.data_frame(dst, sta, &body[6..]);
             if let Some(d) = self.stas.get_mut(&dst) {
                 d.stats.tx_bytes += eth.len() as u64;
@@ -452,7 +490,7 @@ impl Engine {
             let f = self.data_frame(dst, src, &eth[12..]);
             return vec![Self::air(f, RATE_MGMT)];
         }
-        if !self.stas.get(&dst).is_some_and(|s| s.associated) {
+        if !self.stas.get(&dst).is_some_and(|s| s.associated && !s.held) {
             return Vec::new(); // not one of ours
         }
         let f = self.data_frame(dst, src, &eth[12..]);
@@ -465,22 +503,32 @@ impl Engine {
     /// Time out idle devices and abandoned join attempts.
     pub fn tick(&mut self, now: Instant) -> Vec<Out> {
         let mut out = Vec::new();
-        let expired: Vec<(Mac, bool)> = self
+        let expired: Vec<(Mac, bool, bool)> = self
             .stas
             .iter()
             .filter(|(_, s)| {
                 let idle = now.saturating_duration_since(s.last_seen);
-                if s.associated {
+                if s.held {
+                    now.saturating_duration_since(s.held_since) >= HOLD_TIMEOUT
+                        || idle >= IDLE_TIMEOUT
+                } else if s.associated {
                     idle >= IDLE_TIMEOUT
                 } else {
                     idle >= JOIN_TIMEOUT
                 }
             })
-            .map(|(m, s)| (*m, s.associated))
+            .map(|(m, s)| (*m, s.associated, s.held))
             .collect();
-        for (mac, was_associated) in expired {
+        for (mac, was_associated, held) in expired {
             self.stas.remove(&mac);
-            if was_associated {
+            if held {
+                out.push(self.deauth(mac, 1));
+                out.push(Out::Event(Event::Left {
+                    mac,
+                    why: "not approved in time",
+                }));
+            } else if was_associated {
+                self.approved.remove(&mac);
                 out.push(self.deauth(mac, 4)); // inactivity
                 out.push(Out::Event(Event::Left {
                     mac,
@@ -506,6 +554,7 @@ impl Engine {
         if block {
             self.blocked.insert(mac);
         }
+        self.approved.remove(&mac);
         if self.stas.remove(&mac).is_some_and(|s| s.associated) {
             out.push(self.deauth(mac, 1));
             out.push(Out::Event(Event::Left {
@@ -520,6 +569,48 @@ impl Engine {
         out
     }
 
+    /// Turn "ask before letting devices in" on or off. Turning it off lets
+    /// everyone who's waiting in.
+    pub fn set_approval(&mut self, on: bool) -> Vec<Out> {
+        self.approval = on;
+        if on {
+            return Vec::new();
+        }
+        let waiting: Vec<Mac> = self
+            .stas
+            .iter()
+            .filter(|(_, s)| s.held)
+            .map(|(m, _)| *m)
+            .collect();
+        waiting.into_iter().flat_map(|m| self.approve(m)).collect()
+    }
+
+    /// Let a device in: now if it's waiting, or on its next try if it isn't
+    /// connected. Good for this one connection only.
+    pub fn approve(&mut self, mac: Mac) -> Vec<Out> {
+        self.blocked.remove(&mac);
+        self.approved.insert(mac);
+        match self.stas.get_mut(&mac) {
+            Some(s) if s.held => {
+                s.held = false;
+                let (dbm, aid) = (s.stats.dbm, s.aid);
+                vec![Out::Event(Event::Joined { mac, dbm, aid })]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Turn a waiting (or connected) device away; it may ask again.
+    pub fn deny(&mut self, mac: Mac) -> Vec<Out> {
+        self.approved.remove(&mac);
+        let mut out = Vec::new();
+        if self.stas.remove(&mac).is_some_and(|s| s.associated) {
+            out.push(self.deauth(mac, 1));
+            out.push(Out::Event(Event::Left { mac, why: "denied" }));
+        }
+        out
+    }
+
     pub fn unblock(&mut self, mac: &Mac) {
         self.blocked.remove(mac);
     }
@@ -528,7 +619,7 @@ impl Engine {
     pub fn stations(&self) -> Vec<(Mac, StaStats)> {
         self.stas
             .iter()
-            .filter(|(_, s)| s.associated)
+            .filter(|(_, s)| s.associated && !s.held)
             .map(|(m, s)| (*m, s.stats.clone()))
             .collect()
     }
@@ -861,6 +952,105 @@ mod tests {
         assert_eq!(events(&e.on_air(&refused, None, now)).len(), 1);
         refused[1] |= 0x08;
         assert!(events(&e.on_air(&refused, None, now)).is_empty());
+    }
+
+    #[test]
+    fn approval_holds_devices_until_approved() {
+        let (mut e, now) = engine();
+        e.set_approval(true);
+        e.on_air(&auth(PHONE), Some(-50), now);
+        let out = e.on_air(&assoc(PHONE, b"alfa-lab"), Some(-50), now);
+        let r = air(&out)[0];
+        assert_eq!(
+            u16::from_le_bytes([r[26], r[27]]),
+            0,
+            "association itself succeeds"
+        );
+        assert_eq!(
+            events(&out),
+            vec![&Event::Pending {
+                mac: PHONE,
+                dbm: Some(-50)
+            }]
+        );
+        assert!(e.stations().is_empty(), "not counted as connected");
+
+        // Held: nothing passes either way.
+        assert!(
+            e.on_air(&up(PHONE, HOST, [0x08, 0x00], b"dhcp", 1, false), None, now)
+                .is_empty()
+        );
+        let mut eth = PHONE.to_vec();
+        eth.extend_from_slice(&HOST);
+        eth.extend_from_slice(b"\x08\x00x");
+        assert!(e.on_host(&eth).is_empty());
+
+        // Approved: joins, traffic flows.
+        let out = e.approve(PHONE);
+        assert_eq!(
+            events(&out),
+            vec![&Event::Joined {
+                mac: PHONE,
+                dbm: Some(-50),
+                aid: 1
+            }]
+        );
+        assert!(matches!(
+            e.on_air(&up(PHONE, HOST, [0x08, 0x00], b"dhcp", 2, false), None, now)[0],
+            Out::Host(_)
+        ));
+        assert_eq!(e.on_host(&eth).len(), 1);
+
+        // It leaves: next time it must be approved again.
+        e.on_air(&mgmt(12, AP, PHONE, AP, &[3, 0]), None, now);
+        e.on_air(&auth(PHONE), None, now);
+        let out = e.on_air(&assoc(PHONE, b"alfa-lab"), None, now);
+        assert!(matches!(events(&out)[0], Event::Pending { .. }));
+    }
+
+    #[test]
+    fn deny_pre_approve_and_switching_approval_off() {
+        let (mut e, now) = engine();
+        e.set_approval(true);
+        join(&mut e, PHONE, now);
+        let out = e.deny(PHONE);
+        assert_eq!(
+            frames::parse_80211(air(&out)[0]).unwrap().kind,
+            Kind::Deauth
+        );
+        assert_eq!(
+            events(&out),
+            vec![&Event::Left {
+                mac: PHONE,
+                why: "denied"
+            }]
+        );
+
+        // Approved before it (re)joins: straight in.
+        e.approve(LAPTOP);
+        e.on_air(&auth(LAPTOP), None, now);
+        let out = e.on_air(&assoc(LAPTOP, b"alfa-lab"), None, now);
+        assert!(matches!(events(&out)[0], Event::Joined { .. }));
+
+        // Switching approval off lets waiting devices in.
+        join(&mut e, PHONE, now);
+        let out = e.set_approval(false);
+        assert!(matches!(events(&out)[0], Event::Joined { mac: PHONE, .. }));
+    }
+
+    #[test]
+    fn waiting_devices_are_sent_away_after_a_while() {
+        let (mut e, now) = engine();
+        e.set_approval(true);
+        join(&mut e, PHONE, now);
+        // Keeps talking (so not idle), but nobody approves it.
+        let later = now + HOLD_TIMEOUT;
+        e.on_air(&up(PHONE, HOST, [0x08, 0x00], b"x", 5, false), None, later);
+        let out = e.tick(later);
+        assert!(events(&out).contains(&&Event::Left {
+            mac: PHONE,
+            why: "not approved in time"
+        }));
     }
 
     #[test]

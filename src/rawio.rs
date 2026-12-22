@@ -51,6 +51,23 @@ pub fn poll_ready(fds: &[i32], timeout: Duration) -> io::Result<Vec<bool>> {
         .collect())
 }
 
+/// Turn a lost radio socket into a plain explanation when the card itself
+/// went away (unplugged, knocked loose, USB reset): it comes back as a new
+/// device, with a new interface index, in managed mode.
+pub fn explain_radio_loss(ifname: &str, ifindex: u32, e: io::Error) -> io::Error {
+    let now = std::fs::read_to_string(format!("/sys/class/net/{ifname}/ifindex"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    if now == Some(ifindex) {
+        return e;
+    }
+    io::Error::other(
+        "The card disconnected from USB (unplugged, knocked or a USB reset). It usually \
+         reappears within a second or two: start again once it's back. If it keeps happening, \
+         plug it straight into the laptop or use a powered USB hub.",
+    )
+}
+
 /// Two-descriptor form used by the capture helper.
 pub fn poll2(a: i32, b: i32, timeout: Duration) -> io::Result<(bool, bool)> {
     let r = poll_ready(&[a, b], timeout)?;

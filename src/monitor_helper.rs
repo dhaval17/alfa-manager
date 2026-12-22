@@ -147,7 +147,8 @@ fn session(ifname: &str) -> io::Result<()> {
         if let Some(i) = &inject {
             wait = wait.min(i.next_send.saturating_duration_since(now));
         }
-        let (sock_ready, stdin_ready) = poll2(sock.as_raw_fd(), 0, wait)?;
+        let (sock_ready, stdin_ready) = poll2(sock.as_raw_fd(), 0, wait)
+            .map_err(|e| crate::rawio::explain_radio_loss(ifname, iface.ifindex, e))?;
 
         if sock_ready {
             // Drain everything queued, then flush once.

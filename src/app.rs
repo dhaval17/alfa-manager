@@ -286,7 +286,15 @@ impl AlfaApp {
         // Card details on the left, panel buttons on the right (the first
         // row is full with the mode buttons).
         ui.horizontal(|ui| {
-            if let Some(iface) = self.snap.selected_iface() {
+            if let Some(missing) = &self.snap.waiting_for {
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ {missing} disconnected (unplugged or USB reset): showing another card until it's back"
+                    ))
+                    .small()
+                    .color(ORANGE),
+                );
+            } else if let Some(iface) = self.snap.selected_iface() {
                 ui.label(RichText::new(iface.details()).small().weak());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -373,7 +381,8 @@ impl AlfaApp {
         }
         // The soft AP runs in monitor mode: one click switches and opens it.
         let soft_on = iface.mode == IfType::Monitor && self.mon_activity == MonActivity::SoftAp;
-        let supported = iface.supports(IfType::Monitor);
+        // Built for the Alfa (rtl8187): other drivers can't run it.
+        let supported = iface.supports(IfType::Monitor) && iface.is_rtl8187();
         let resp = ui
             .add_enabled_ui(!busy && supported, |ui| {
                 ui.selectable_label(soft_on, "Soft AP")
@@ -382,7 +391,8 @@ impl AlfaApp {
             .on_hover_text(
                 "Host an open Wi-Fi network from this card (lab use), with internet sharing \
                  and a device monitor. Switches the card to monitor mode.",
-            );
+            )
+            .on_disabled_hover_text("The soft AP runs only on the Alfa AWUS036H (rtl8187 driver)");
         if resp.clicked() && !soft_on {
             self.mon_activity = MonActivity::SoftAp;
             if iface.mode != IfType::Monitor {
@@ -404,7 +414,8 @@ impl AlfaApp {
     /// (mode and MAC changes take the card down).
     fn request_action(&mut self, iface: &InterfaceInfo, action: Action) {
         let disconnects = matches!(action, Action::SetMode { .. } | Action::SetMac { .. });
-        if disconnects && iface.is_connected() {
+        let internet = crate::device::default_route_iface().as_deref() == Some(iface.name.as_str());
+        if disconnects && (iface.is_connected() || internet) {
             let to = iface
                 .ssid
                 .as_ref()
@@ -416,11 +427,20 @@ impl AlfaApp {
                 }
                 _ => format!("Change the MAC address of {}?", iface.name),
             };
-            let body = format!(
-                "{} is connected{to}. This will disconnect it; if it's your internet \
-                 connection, you'll lose it until it reconnects or you switch back.",
-                iface.name
-            );
+            let body = if internet {
+                format!(
+                    "⚠ {} ({}) carries this laptop's internet connection{to}. Changing it \
+                     will cut your internet until you switch it back. Is this the card you meant?",
+                    iface.name,
+                    iface.label()
+                )
+            } else {
+                format!(
+                    "{} is connected{to}. This will disconnect it until it reconnects or you \
+                     switch back.",
+                    iface.name
+                )
+            };
             self.confirm = Some(Confirm {
                 action,
                 title,
@@ -587,6 +607,10 @@ impl AlfaApp {
                     MonActivity::Capture => {
                         let filter = self.filter.clone();
                         self.monitor.ui(ui, &iface, &filter);
+                    }
+                    MonActivity::SoftAp if !iface.is_rtl8187() => {
+                        ui.add_space(20.0);
+                        ui.label("The soft AP runs only on the Alfa AWUS036H. Pick it in the interface list.");
                     }
                     MonActivity::SoftAp => {
                         let mut nearby = self.history.all_ssids();

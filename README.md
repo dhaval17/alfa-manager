@@ -95,7 +95,12 @@ out of range don't vanish. Nothing is written to disk: the history ends when you
 - A hidden AP that revealed its name earlier keeps that name in the history.
 
 The interface picker lists every wireless interface. If the AWUS036H is plugged in it's selected
-automatically (it's recognised by its USB ID plus Alfa's `00:c0:ca` MAC prefix).
+automatically (it's recognised by its USB ID plus Alfa's `00:c0:ca` factory MAC prefix).
+
+The app **sticks to the card you chose**. If it disappears for a moment (unplugged, knocked loose,
+a USB reset), the app shows another card meanwhile with a warning in the top bar, and switches back
+by itself when the card reappears. Changing the mode or MAC of the card that carries the laptop's
+**internet connection** (the default route) always asks first, and says so plainly.
 
 ## Build
 
@@ -202,17 +207,33 @@ the app only reads frame headers and network names.
 
 ## Soft AP
 
-The AWUS036H's driver has no access-point mode, so the app builds one itself: **Soft AP** (in the
+The soft AP runs **only on the Alfa AWUS036H** (the `rtl8187` driver it was built and tested
+for). The AWUS036H's driver has no access-point mode, so the app builds one itself: **Soft AP** (in the
 Mode row) switches the card to monitor mode and the app acts as the access point, sending beacons,
 answering devices that want to join, and passing their traffic through a virtual network
 interface. It's an **open network for testing and labs**: unencrypted, a few Mb/s, and phones in
 power-saving mode may drop now and then.
 
-Set a name, a 2.4 GHz channel and whether to share internet, then **▶ Start soft AP** (it asks for
-your password: it needs root for the network interface, DHCP server and firewall).
+Set a name, a 2.4 GHz channel, whether to share internet and whether to **approve devices
+manually** (on by default), then **▶ Start soft AP** (it asks for your password: it needs root for
+the network interface, DHCP server and firewall).
 
 While it runs:
 
+- **Approval ON / OFF**: with approval on, every device that joins is held at the door: it can
+  associate, but gets no address and nothing it sends gets through. It appears in **Waiting for
+  your approval** at the top, with a desktop notification, and you choose:
+
+  | Button | Effect |
+  |--------|--------|
+  | ✔ Approve | Let it in now. Its pending DHCP request completes and it's online in a second or two |
+  | Deny | Turn it away this time (it may ask again) |
+  | Block | Turn it away now and every time |
+
+  An approval lasts **for that one connection**: when the device disconnects (or times out), it
+  must be approved again, even if it connected before. Devices that give up while waiting stay in
+  the list for 10 minutes; approving one lets it straight in on its next try. A device nobody
+  approves is sent away after 5 minutes. Switching approval off lets everyone who's waiting in.
 - **Internet sharing ON / OFF**: one button. On, devices reach the internet through this laptop;
   off, they stay connected but can only reach the laptop. Either way they **can't reach your home
   network** (router, NAS, other devices: all private address ranges are blocked).
@@ -239,6 +260,10 @@ Good to know:
 - **Troubleshooting:** tick *Save a capture of the handshakes and a log* before starting. Frames
   to and from the soft AP (cut at 600 bytes), probe requests and what it sends are saved as
   `~/alfa-captures/softap-<time>.pcap` (opens in Wireshark), with an event log next to it.
+- If the card drops off USB while the soft AP runs (a knock, a loose cable, a USB reset), the
+  soft AP stops and says so. The card comes back in managed mode within a second or two: press
+  **Soft AP** and **Start** again. If it keeps happening, plug it straight into the laptop or use a
+  powered USB hub; the AWUS036H draws a lot of power while transmitting.
 - Under heavy downloads the card's transmit queue can fill up; the soft AP waits briefly for it
   to drain rather than dropping frames, and only warns if transmitting stops altogether.
 

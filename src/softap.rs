@@ -29,6 +29,12 @@ pub enum Line {
         gateway: String,
     },
     Internet(bool),
+    Approval(bool),
+    /// Associated and waiting for the user's approval.
+    Pending {
+        mac: Mac,
+        dbm: Option<i8>,
+    },
     Probe {
         mac: Mac,
         dbm: Option<i8>,
@@ -82,6 +88,11 @@ pub fn parse_line(line: &str) -> Option<Line> {
             gateway: t.next()?.to_string(),
         },
         "internet" => Line::Internet(t.next()? == "on"),
+        "approval" => Line::Approval(t.next()? == "on"),
+        "pending" => Line::Pending {
+            mac: mac(t.next())?,
+            dbm: dbm(t.next()),
+        },
         "probe" => Line::Probe {
             mac: mac(t.next())?,
             dbm: dbm(t.next()),
@@ -126,6 +137,8 @@ pub enum DevState {
     Looking,
     /// Authenticated, associating.
     Joining,
+    /// Associated, waiting for your approval (no traffic passes).
+    Pending,
     Connected,
     Refused,
     Left,
@@ -151,6 +164,10 @@ pub struct Device {
     /// Why it was refused or left, most recently.
     pub note: Option<String>,
     pub ever_connected: bool,
+    /// Started waiting for approval (this attempt).
+    pub waiting_since: Option<Instant>,
+    /// You approved it while it wasn't waiting: it gets in on its next try.
+    pub preapproved: bool,
 }
 
 impl Device {
@@ -172,6 +189,8 @@ impl Device {
             attempts: 0,
             note: None,
             ever_connected: false,
+            waiting_since: None,
+            preapproved: false,
         }
     }
 
@@ -230,10 +249,22 @@ impl Tracker {
                     d.state = DevState::Joining;
                 }
             }
+            Line::Pending { mac, dbm } => {
+                let d = self.dev(*mac, now);
+                d.dbm = dbm.or(d.dbm);
+                d.state = DevState::Pending;
+                d.waiting_since = Some(now);
+                d.attempts += 1;
+                d.note = None;
+                let who = d.name();
+                self.note(format!("{who} wants to join: approve or deny it"));
+            }
             Line::Joined { mac, dbm } => {
                 let d = self.dev(*mac, now);
                 d.dbm = dbm.or(d.dbm);
                 d.state = DevState::Connected;
+                d.waiting_since = None;
+                d.preapproved = false;
                 d.connected_at = Some(SystemTime::now());
                 d.connections += 1;
                 d.ever_connected = true;
@@ -258,6 +289,7 @@ impl Tracker {
                 d.session_down = 0;
                 d.state = DevState::Left;
                 d.connected_at = None;
+                d.waiting_since = None;
                 d.note = Some(why.clone());
                 let who = d.name();
                 if was == DevState::Connected {
@@ -290,7 +322,11 @@ impl Tracker {
                     self.note(format!("{who} got address {ip}"));
                 }
             }
-            Line::Ready { .. } | Line::Internet(_) | Line::Warn(_) | Line::Error(_) => {}
+            Line::Ready { .. }
+            | Line::Internet(_)
+            | Line::Approval(_)
+            | Line::Warn(_)
+            | Line::Error(_) => {}
         }
     }
 
@@ -305,6 +341,20 @@ impl Tracker {
     }
 
     /// Looking for the network, joining or refused, recently.
+    /// Waiting for approval now, or gave up waiting recently (approving those
+    /// lets them in on their next try).
+    pub fn pending(&self) -> Vec<Device> {
+        self.sorted(|d| {
+            d.state == DevState::Pending
+                || (d.state == DevState::Left
+                    && d.last_seen.elapsed() < ATTEMPT_WINDOW
+                    && matches!(
+                        d.note.as_deref(),
+                        Some("gave up waiting for approval" | "not approved in time")
+                    ))
+        })
+    }
+
     pub fn attempting(&self) -> Vec<Device> {
         self.sorted(|d| {
             matches!(
@@ -348,6 +398,8 @@ pub struct Shared {
     pub gateway: Option<String>,
     /// Confirmed by the helper.
     pub internet: Option<bool>,
+    /// "Ask before letting devices in", as confirmed by the helper.
+    pub approval: Option<bool>,
     pub tracker: Tracker,
     pub warning: Option<String>,
     pub started: Instant,
@@ -371,6 +423,7 @@ impl SoftAp {
         ssid: &str,
         freq: u32,
         internet: bool,
+        approval: bool,
         tracker: Tracker,
         debug: bool,
     ) -> std::io::Result<Self> {
@@ -393,6 +446,7 @@ impl SoftAp {
                 iface,
                 &freq.to_string(),
                 if internet { "on" } else { "off" },
+                if approval { "on" } else { "off" },
                 ssid,
             ])
             .stdin(Stdio::piped())
@@ -404,6 +458,7 @@ impl SoftAp {
             bssid: None,
             gateway: None,
             internet: None,
+            approval: None,
             tracker,
             warning: None,
             started: Instant::now(),
@@ -438,6 +493,7 @@ impl SoftAp {
                     }
                 }
             })?;
+        let ssid_for_notice = ssid.to_string();
         let s = shared.clone();
         thread::Builder::new()
             .name("softap-status".into())
@@ -458,6 +514,18 @@ impl SoftAp {
                             g.started = Instant::now();
                         }
                         Some(Line::Internet(on)) => g.internet = Some(on),
+                        Some(Line::Approval(on)) => g.approval = Some(on),
+                        Some(line @ Line::Pending { .. }) => {
+                            g.tracker.apply(&line, Instant::now());
+                            if let Line::Pending { mac, .. } = line {
+                                let who = g.tracker.devices.get(&mac).map(Device::name);
+                                crate::alerts::notify(&[format!(
+                                    "{} wants to join \"{}\": open Alfa Manager to approve it",
+                                    who.unwrap_or_else(|| format_mac(&mac)),
+                                    ssid_for_notice
+                                )]);
+                            }
+                        }
                         Some(Line::Warn(w)) => g.warning = Some(w),
                         Some(Line::Error(e)) => last_error = Some(e),
                         Some(line) => g.tracker.apply(&line, Instant::now()),
@@ -520,6 +588,24 @@ impl SoftAp {
             Cmd::Unblock(m) => {
                 g.tracker.blocked.remove(m);
             }
+            Cmd::Approve(m) => {
+                g.tracker.blocked.remove(m);
+                if let Some(d) = g.tracker.devices.get_mut(m)
+                    && d.state != DevState::Pending
+                {
+                    d.preapproved = true;
+                }
+            }
+            // A device that already gave up has no connection to end, so the
+            // helper won't report anything: take it off the list here.
+            Cmd::Deny(m) => {
+                if let Some(d) = g.tracker.devices.get_mut(m)
+                    && d.state != DevState::Pending
+                {
+                    d.preapproved = false;
+                    d.note = Some("denied".into());
+                }
+            }
             _ => {}
         }
     }
@@ -559,6 +645,7 @@ impl SoftAp {
                 bssid: Some([0x00, 0xc0, 0xca, 1, 2, 3]),
                 gateway: Some("10.84.42.1".into()),
                 internet: Some(true),
+                approval: Some(true),
                 tracker,
                 warning: None,
                 started: Instant::now(),
@@ -591,6 +678,9 @@ pub mod tests {
             "sta 3c:11:22:33:44:55 -70 100 200",
             "left 3c:11:22:33:44:55 timed out",
             "refused 02:99:99:99:99:99 -80 blocked",
+            "pending 0a:aa:aa:aa:aa:01 -50",
+            "pending 0a:aa:aa:aa:aa:02 -66",
+            "left 0a:aa:aa:aa:aa:02 gave up waiting for approval",
         ] {
             t.apply(&parse_line(l).unwrap(), now);
         }
@@ -659,6 +749,48 @@ pub mod tests {
                 .iter()
                 .any(|(_, m)| m == "Pixel-7 got address 10.84.42.57")
         );
+    }
+
+    #[test]
+    fn pending_devices_and_approvals() {
+        let t = sample();
+        let p = t.pending();
+        assert_eq!(p.len(), 2, "waiting now + gave up recently");
+        assert!(
+            p.iter()
+                .any(|d| d.state == DevState::Pending && d.waiting_since.is_some())
+        );
+        assert!(p.iter().any(|d| d.state == DevState::Left));
+        assert!(
+            t.attempting().iter().all(|d| d.state != DevState::Pending),
+            "not double-listed"
+        );
+        assert!(
+            t.log
+                .iter()
+                .any(|(_, m)| m.ends_with("wants to join: approve or deny it"))
+        );
+
+        // Approving the one that gave up pre-approves it; denying drops it.
+        let mut ap = SoftAp::fake(sample());
+        let gave_up = [0x0a, 0xaa, 0xaa, 0xaa, 0xaa, 0x02];
+        ap.send(&Cmd::Approve(gave_up));
+        assert!(ap.shared().tracker.devices[&gave_up].preapproved);
+        ap.send(&Cmd::Deny(gave_up));
+        assert_eq!(ap.shared().tracker.pending().len(), 1);
+
+        // Approved while waiting: the helper reports it joined.
+        let mut t = sample();
+        t.apply(
+            &parse_line("joined 0a:aa:aa:aa:aa:01 -50 3").unwrap(),
+            Instant::now(),
+        );
+        assert!(
+            t.pending()
+                .iter()
+                .all(|d| d.mac != [0x0a, 0xaa, 0xaa, 0xaa, 0xaa, 0x01])
+        );
+        assert_eq!(parse_line("approval on"), Some(Line::Approval(true)));
     }
 
     #[test]

@@ -195,6 +195,21 @@ impl InterfaceInfo {
     }
 }
 
+/// The interface carrying the default route (your internet connection).
+pub fn default_route_iface() -> Option<String> {
+    default_route_in(&fs::read_to_string("/proc/net/route").ok()?)
+}
+
+/// Parse /proc/net/route: the default route has destination 00000000 and
+/// the gateway flag (0x2) set.
+fn default_route_in(table: &str) -> Option<String> {
+    table.lines().skip(1).find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let flags = u32::from_str_radix(f.get(3)?, 16).ok()?;
+        (f.get(1) == Some(&"00000000") && flags & 0x2 != 0).then(|| f[0].to_string())
+    })
+}
+
 /// Default choice: the Alfa card, else any RTL8187, else the first interface.
 pub fn pick_default(ifaces: &[InterfaceInfo]) -> Option<&InterfaceInfo> {
     ifaces
@@ -202,4 +217,18 @@ pub fn pick_default(ifaces: &[InterfaceInfo]) -> Option<&InterfaceInfo> {
         .find(|i| i.is_alfa_awus036h())
         .or_else(|| ifaces.iter().find(|i| i.is_rtl8187()))
         .or_else(|| ifaces.first())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_internet_interface() {
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+            wlan0\t0000A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n\
+            wlan0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
+        assert_eq!(default_route_in(table).as_deref(), Some("wlan0"));
+        assert_eq!(default_route_in("Iface\tDestination\n"), None);
+    }
 }
