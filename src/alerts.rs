@@ -222,6 +222,21 @@ impl Alerts {
     }
 }
 
+impl Alerts {
+    /// Alerts raised elsewhere (attack findings in monitor mode): logged
+    /// and, if enabled, sent to the desktop.
+    pub fn external(&mut self, msgs: Vec<String>) -> Vec<String> {
+        for msg in &msgs {
+            self.log.push_front((SystemTime::now(), msg.clone()));
+        }
+        self.log.truncate(LOG_LEN);
+        if self.desktop && !msgs.is_empty() {
+            notify(&msgs);
+        }
+        msgs
+    }
+}
+
 /// One desktop notification per batch, so a burst doesn't flood the screen.
 pub(crate) fn notify(msgs: &[String]) {
     let (title, body) = match msgs {

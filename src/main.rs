@@ -14,8 +14,10 @@ mod details_ui;
 mod device;
 mod domains;
 mod export;
+mod frame_info;
 mod frames;
 mod history;
+mod ids;
 mod monitor;
 mod monitor_helper;
 mod monitor_ui;
@@ -63,9 +65,10 @@ OPTIONS:
         --history <session|all-time>
                             Show this session's history or every network remembered
         --select <BSSID>    Open the details of this access point at start
-        --demo <devices|websites|setup|capture>  Show a pretend Alfa: the soft AP
-                            with made-up devices and websites, its setup, or the
-                            capture screen (changes nothing)
+        --demo <devices|websites|setup|capture|frames|roaming>  Show a pretend
+                            Alfa with made-up data: the soft AP (devices, websites,
+                            setup) or a capture (security, frames, roaming tab).
+                            Changes nothing
         --screenshot <FILE> Open the window, save a PNG of it once results are in, then exit
         --screenshot-delay <SECS>
                             How long to run before taking that screenshot (default 4)
@@ -127,10 +130,14 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--demo" => match it.next().as_deref() {
-                Some(v @ ("devices" | "websites" | "setup" | "capture")) => {
+                Some(v @ ("devices" | "websites" | "setup" | "capture" | "frames" | "roaming")) => {
                     args.demo = Some(v.to_string())
                 }
-                _ => return Err("--demo needs `devices`, `websites`, `setup` or `capture`".into()),
+                _ => {
+                    return Err(
+                        "--demo needs devices, websites, setup, capture, frames or roaming".into(),
+                    );
+                }
             },
             "--select" => {
                 let mac = it.next().ok_or("--select needs a BSSID")?;

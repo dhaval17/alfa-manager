@@ -1,7 +1,7 @@
 //! Decoding captured frames: the pcap stream from the capture helper, the
 //! radiotap header the kernel adds in monitor mode, and the 802.11 header.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// pcap link type for 802.11 frames with a radiotap header.
 pub const LINKTYPE_IEEE802_11_RADIOTAP: u32 = 127;
@@ -39,6 +39,15 @@ pub struct Record {
 impl Record {
     pub fn packet(&self) -> &[u8] {
         &self.raw[16..]
+    }
+
+    /// When the helper captured it (from the record header).
+    pub fn time(&self) -> SystemTime {
+        let secs = u32::from_le_bytes(self.raw[0..4].try_into().expect("4 bytes"));
+        let usecs = u32::from_le_bytes(self.raw[4..8].try_into().expect("4 bytes"));
+        SystemTime::UNIX_EPOCH
+            + Duration::from_secs(secs.into())
+            + Duration::from_micros(usecs.min(999_999).into())
     }
 }
 
@@ -96,6 +105,10 @@ pub struct Radiotap {
     pub has_fcs: bool,
     /// The checksum didn't match: the frame is corrupt.
     pub bad_fcs: bool,
+    /// Legacy bit rate in 500 kb/s units (2 = 1 Mb/s, 108 = 54 Mb/s).
+    pub rate: Option<u8>,
+    /// Sent with the short 802.11b preamble.
+    pub short_preamble: bool,
 }
 
 /// Parse the fields we need (flags, channel, signal). Fields are laid out in
@@ -130,9 +143,11 @@ pub fn parse_radiotap(pkt: &[u8]) -> Option<Radiotap> {
         let field = pkt[..len].get(off..off + size)?;
         match bit {
             1 => {
+                rt.short_preamble = field[0] & 0x02 != 0;
                 rt.has_fcs = field[0] & 0x10 != 0;
                 rt.bad_fcs = field[0] & 0x40 != 0;
             }
+            2 => rt.rate = Some(field[0]).filter(|r| *r > 0),
             3 => rt.freq = Some(u16::from_le_bytes([field[0], field[1]])),
             5 => rt.dbm = Some(field[0] as i8),
             _ => {}
@@ -175,6 +190,13 @@ pub fn is_local(mac: &Mac) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame<'a> {
     pub kind: Kind,
+    /// 0 management, 1 control, 2 data.
+    pub ftype: u8,
+    pub subtype: u8,
+    /// A retransmission.
+    pub retry: bool,
+    /// Sequence number (management and data frames).
+    pub seq: Option<u16>,
     pub to_ds: bool,
     pub from_ds: bool,
     pub protected: bool,
@@ -224,8 +246,16 @@ pub fn parse_80211(f: &[u8]) -> Option<Frame<'_>> {
     } else {
         &[]
     };
+    let seq = (ftype != 1)
+        .then(|| f.get(22..24))
+        .flatten()
+        .map(|b| u16::from_le_bytes([b[0], b[1]]) >> 4);
     Some(Frame {
         kind,
+        ftype: ftype as u8,
+        subtype: subtype as u8,
+        retry: flags & 0x08 != 0,
+        seq,
         to_ds: flags & 0x01 != 0,
         from_ds: flags & 0x02 != 0,
         protected: flags & 0x40 != 0,
@@ -248,6 +278,27 @@ impl Frame<'_> {
             (false, false) => Some((a3, unicast(a2))),        // ad-hoc / direct
             (true, true) => None,
         }
+    }
+}
+
+/// Microseconds a frame of `len` bytes (including its checksum) spends on
+/// the air at a legacy rate (500 kb/s units): 802.11b DSSS/CCK or 802.11g
+/// OFDM. Unknown rates count as 1 Mb/s, the slowest (beacons' usual rate).
+pub fn airtime_us(len: usize, rate: Option<u8>, short_preamble: bool) -> u32 {
+    let bits = len as u64 * 8;
+    match rate.unwrap_or(2) {
+        // 1, 2, 5.5, 11 Mb/s: 192 µs long preamble (96 µs short, not at 1 Mb/s)
+        r @ (2 | 4 | 11 | 22) => {
+            let preamble = if short_preamble && r != 2 { 96 } else { 192 };
+            (preamble + (bits * 2).div_ceil(u64::from(r))) as u32
+        }
+        // OFDM: 20 µs preamble + 4 µs symbols (16 service + 6 tail bits) + 6 µs extension
+        r @ (12 | 18 | 24 | 36 | 48 | 72 | 96 | 108) => {
+            let per_symbol = u64::from(r) * 2; // data bits per 4 µs symbol
+            (20 + 4 * (16 + bits + 6).div_ceil(per_symbol) + 6) as u32
+        }
+        // Anything else (HT etc. isn't decodable by this card): count by rate.
+        r => (192 + (bits * 2).div_ceil(u64::from(r.max(1)))) as u32,
     }
 }
 
@@ -314,11 +365,12 @@ pub fn probe_request(source: Mac, seq: u16) -> Vec<u8> {
     f
 }
 
-#[cfg(test)]
-pub mod tests {
-    use super::*;
+/// Hand-built frames, for tests and `--demo` (made-up networks and devices).
+pub mod synth {
+    use super::Mac;
 
     /// radiotap: flags (with FCS) + channel + dBm signal, as rtl8187 sends.
+    #[cfg(test)]
     pub fn radiotap(freq: u16, dbm: i8, fcs: bool) -> Vec<u8> {
         let present: u32 = (1 << 1) | (1 << 3) | (1 << 5);
         let mut r = vec![0, 0, 0, 0];
@@ -343,6 +395,7 @@ pub mod tests {
         f
     }
 
+    #[cfg(test)]
     pub fn beacon_body(ssid: &[u8]) -> Vec<u8> {
         let mut b = vec![0u8; 8]; // timestamp
         b.extend_from_slice(&100u16.to_le_bytes());
@@ -362,6 +415,52 @@ pub mod tests {
         f.extend_from_slice(&[0, 0, 0xde, 0xad]);
         f
     }
+
+    /// radiotap with a legacy bit rate (500 kb/s units).
+    pub fn radiotap_rate(freq: u16, dbm: i8, rate: u8) -> Vec<u8> {
+        let present: u32 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5);
+        let mut r = vec![0, 0, 0, 0];
+        r.extend_from_slice(&present.to_le_bytes());
+        r.push(0); // flags @8
+        r.push(rate); // @9
+        r.extend_from_slice(&freq.to_le_bytes()); // @10
+        r.extend_from_slice(&0x00a0u16.to_le_bytes());
+        r.push(dbm as u8); // @14
+        let len = r.len() as u16;
+        r[2..4].copy_from_slice(&len.to_le_bytes());
+        r
+    }
+
+    /// A beacon body: name, channel and either WPA2-Personal or open.
+    pub fn beacon_body_sec(ssid: &[u8], channel: u8, wpa2: bool) -> Vec<u8> {
+        let mut b = vec![0u8; 8]; // timestamp
+        b.extend_from_slice(&100u16.to_le_bytes());
+        let cap: u16 = if wpa2 { 0x0411 } else { 0x0401 };
+        b.extend_from_slice(&cap.to_le_bytes());
+        b.extend_from_slice(&[0, ssid.len() as u8]);
+        b.extend_from_slice(ssid);
+        b.extend_from_slice(&[1, 4, 0x82, 0x84, 0x8b, 0x96]); // 1, 2, 5.5, 11 Mb/s
+        b.extend_from_slice(&[3, 1, channel]);
+        if wpa2 {
+            b.extend_from_slice(&[
+                0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f,
+                0xac, 2, 0, 0,
+            ]);
+        }
+        b
+    }
+
+    /// Authentication body: algorithm (0 open), step, status.
+    pub fn auth_body(alg: u16, step: u16, status: u16) -> Vec<u8> {
+        [alg.to_le_bytes(), step.to_le_bytes(), status.to_le_bytes()].concat()
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub use super::synth::{beacon_body, data, mgmt, radiotap};
 
     const AP: Mac = [0x02, 0, 0, 0, 0, 1];
     const STA: Mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
@@ -456,6 +555,49 @@ pub mod tests {
         assert_eq!(fr.addr1, BROADCAST);
         assert_eq!(fr.addr2, Some(STA));
         assert_eq!(ie_ssid(mgmt_ies(&fr)), Some(&[][..]));
+    }
+
+    #[test]
+    fn airtime_of_common_frames() {
+        // A 100-byte beacon at 1 Mb/s: 192 + 800 µs.
+        assert_eq!(airtime_us(100, Some(2), false), 992);
+        assert_eq!(airtime_us(100, None, false), 992);
+        // 1500 bytes at 11 Mb/s, short preamble: 96 + ceil(12000/11).
+        assert_eq!(airtime_us(1500, Some(22), true), 96 + 1091);
+        // 1500 bytes at 54 Mb/s OFDM: 20 + 4*ceil(12022/216) + 6 = 250.
+        assert_eq!(airtime_us(1500, Some(108), false), 250);
+        // 14-byte ACK at 6 Mb/s: 20 + 4*ceil(134/24) + 6 = 50.
+        assert_eq!(airtime_us(14, Some(12), false), 50);
+    }
+
+    #[test]
+    fn rate_retry_and_sequence() {
+        // flags (bit 1), rate (bit 2), channel (bit 3), signal (bit 5)
+        let mut rt = vec![0, 0, 0, 0, 0b0010_1110, 0, 0, 0, 0x02, 22, 0, 0, 0, 0, 0, 0];
+        // header: flags(1) rate(1) pad(0) channel(2+2 aligned at 10) signal(1)
+        rt[2] = 16;
+        rt[10..12].copy_from_slice(&2437u16.to_le_bytes());
+        rt[14] = (-50i8) as u8;
+        let r = parse_radiotap(&rt).unwrap();
+        assert_eq!(
+            (r.rate, r.short_preamble, r.freq, r.dbm),
+            (Some(22), true, Some(2437), Some(-50))
+        );
+
+        let mut f = mgmt(
+            12,
+            BROADCAST,
+            [2, 0, 0, 0, 0, 1],
+            [2, 0, 0, 0, 0, 1],
+            &[7, 0],
+        );
+        f[1] |= 0x08; // retry
+        f[22..24].copy_from_slice(&(1234u16 << 4).to_le_bytes());
+        let p = parse_80211(&f).unwrap();
+        assert_eq!(
+            (p.kind, p.retry, p.seq, p.subtype, p.ftype),
+            (Kind::Deauth, true, Some(1234), 12, 0)
+        );
     }
 
     #[test]

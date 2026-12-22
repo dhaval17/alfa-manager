@@ -411,7 +411,9 @@ impl AlfaApp {
         }
         if let Some(what) = &opts.demo {
             let iface = InterfaceInfo::demo();
-            if what != "capture" {
+            if matches!(what.as_str(), "capture" | "frames" | "roaming") {
+                app.monitor.demo(&iface.name, what);
+            } else {
                 app.softap.demo(&iface.name, what);
             }
             app.snap = Snapshot {
@@ -420,7 +422,7 @@ impl AlfaApp {
                 refreshed: Some(Instant::now()),
                 ..Snapshot::default()
             };
-            app.mon_activity = if what == "capture" {
+            app.mon_activity = if matches!(what.as_str(), "capture" | "frames" | "roaming") {
                 MonActivity::Capture
             } else {
                 MonActivity::SoftAp
@@ -925,10 +927,7 @@ impl AlfaApp {
                         ui.add_space(20.0);
                         ui.label("The soft AP is using the card. Stop it (Soft AP, top bar) before capturing.");
                     }
-                    MonActivity::Capture => {
-                        let filter = self.filter.clone();
-                        self.monitor.ui(ui, &iface, &filter);
-                    }
+                    MonActivity::Capture => self.monitor.ui(ui, &iface),
                     MonActivity::SoftAp if !iface.is_rtl8187() => {
                         ui.add_space(20.0);
                         ui.label("The soft AP runs only on the Alfa AWUS036H. Pick it in the interface list.");
@@ -2018,6 +2017,15 @@ impl eframe::App for AlfaApp {
                     n => format!("{last} (+{} more in Alerts)", n - 1),
                 };
                 self.alert_flash = Some((text, Instant::now()));
+            }
+        }
+
+        // Attack findings from a capture go to the Alerts log like any alert.
+        let found = self.monitor.take_alerts();
+        if !found.is_empty() {
+            let msgs = self.alerts.external(found);
+            if let Some(last) = msgs.last() {
+                self.alert_flash = Some((last.clone(), Instant::now()));
             }
         }
 

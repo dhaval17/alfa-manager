@@ -197,9 +197,9 @@ cargo build --release
     --select <BSSID>     open the details of this access point at start
     --screenshot <FILE>  open the window, save a PNG once results are in, then exit
     --screenshot-delay <SECS>  how long to run before that screenshot (default 4)
-    --demo <devices|websites|setup|capture>  show a pretend Alfa with made-up data: the soft AP
-                         (devices or Websites tab), its setup, or the capture screen. Changes
-                         nothing and saves nothing; handy for screenshots and trying the layout
+    --demo <devices|websites|setup|capture|frames|roaming>  show a pretend Alfa with made-up
+                         data: the soft AP (devices or Websites tab) or its setup, or a capture
+                         (Security, Frames or Roaming tab). Changes nothing and saves nothing
 ```
 
 `--list --json` prints one JSON document: the interface (`name`, `driver`, `mac`, `mode`,
@@ -316,10 +316,34 @@ asks for your password once per capture (not per channel change).
 | ● Record | Saves frames to `~/alfa-captures/capture-YYYYMMDD-HHMMSS.pcap` (radiotap + 802.11, opens in Wireshark). *Open folder* shows it |
 | Injection test | Sends 5 broadcast probe requests (what any Wi-Fi device sends when looking for networks) on the current channel and counts the replies addressed to this card. Replies mean injection works |
 | Counters | Frames per second and totals by type: beacons, probe requests/responses, data, control, join (auth/association), deauth/disassociation, corrupt |
-| Channel bars | Frames heard per channel this session; the tuned channel is green |
+| Air time | How much of the time each channel is busy, from the frames heard there (each frame's length and bit rate give its time on the air) divided by how long the card listened to that channel; green under 25 %, amber, red from 50 %. The tuned channel is outlined. This card decodes only 802.11b/g, so 802.11n/ac traffic isn't counted: busy channels can be busier than shown. The driver doesn't report the hardware's own busy-time counters |
 | Access points | SSID, BSSID, channel (as the AP announces it), signal, security, beacon and data counts, clients, deauth frames. Hidden networks are **revealed** when a probe response or a device joining names them |
 | Clients | Devices exchanging data with an AP: which AP, signal, frame count, and the networks they've asked for |
 | Probe requests | Devices looking for networks and the names they asked for. `random` marks a locally administered (randomised) MAC, which phones use while searching |
+| Frames | The latest 3,000 frames, newest first: time, channel, signal, type in words (*Beacon*, *Probe request*, *Deauthentication*, *QoS data*, *ACK*…), from, to, and what's in it (`"Home" · ch 6 · WPA2`, `looking for any network`, `reason 7: not associated yet`, `to AP · Key handshake (EAPOL)`). Show all, management, control or data; beacons hidden by default; **Pause** to read. Click a frame for its radio details, the 802.11 header with each address's role and maker, the decoded contents (beacons in full) and a hex dump. **Save as pcap** writes the frames shown to `~/alfa-captures/frames-….pcap` (**Open in Wireshark** when it's installed) |
+| Security | Attacks noticed while listening (below); the tab turns red or amber when there are any |
+| Roaming | Devices moving from one access point to another (for example between mesh nodes): when, which device, which network, from and to which access point and channel. Switching to a different network is marked |
+
+The table filter (top right of the tabs) searches names and addresses in every tab.
+
+### Attack detector
+
+While a capture runs, the **Security** tab watches for patterns ordinary networks don't produce.
+It only listens; nothing is transmitted.
+
+| Finding | Raised when |
+|---------|-------------|
+| Disconnect flood | 20 or more deauthentication / disassociation frames for one access point within 10 s, or 5 or more sent to everyone (broadcast). Names the network, the targets and the reason codes |
+| Fake network flood | 20 or more new access points within 10 s, after the first 30 s of a capture (the first sweep finds every real network at once) |
+| Join flood | 30 or more different devices authenticating to one access point within 10 s |
+| Possible evil twin | A network name that is protected (WPA2/WPA3) on one access point but open, WEP or WPA1 on another. Mixed WPA2/WPA3 is normal and isn't flagged |
+| Cloned access point | One address advertised with channels or security that keep switching (two radios using one address) |
+| Answering for many networks | One address advertising 3 or more network names within 2 minutes, how KARMA-style rogue access points lure devices |
+
+Each finding shows what was seen, when, on which channel and why it matters; it's also added to
+the **Alerts** log and, if desktop alerts are on, sent as a notification. While hopping, the card
+hears each channel only part of the time: lock it to one channel to watch a network closely. A
+finding is a strong hint, not proof (a guest network can share a name with a protected one).
 
 How it works: the app runs itself as `alfa-manager --helper monitor-session <iface>` through
 pkexec. That helper only accepts a wireless interface already in monitor mode, streams frames to
@@ -328,9 +352,9 @@ checked. When the app stops the capture or quits, it closes the helper's input a
 exits, so nothing is left running as root. Decoding, statistics and the recording all happen in
 the app, as your user.
 
-A deauth count that keeps climbing on one AP can mean someone is knocking devices off that
-network. Only capture where you're allowed to; contents of protected networks stay encrypted, and
-the app only reads frame headers and network names.
+Only capture where you're allowed to; contents of protected networks stay encrypted, and the app
+only reads frame headers and network names. Tables are bounded (2,000 access points, 4,000
+devices, the latest 3,000 frames), so floods of made-up addresses can't use up memory.
 
 ## Soft AP
 
@@ -526,9 +550,13 @@ src/
   export.rs    CSV / JSON export of the list, session and all-time history
   stats.rs     totals and breakdowns; stats_ui.rs draws the Stats tab
   monitor_ui.rs  monitor view: capture controls, counters, channel bars, AP/client/probe tables
-  monitor.rs   capture session (helper process, pcap recording) and frame statistics
+  monitor.rs   capture session (helper process, pcap recording), frame statistics, air time,
+               roaming, the frame log
+  ids.rs       attack detector: disconnect / fake-network / join floods, evil twins, cloned
+               access points, access points answering for many networks
+  frame_info.rs  frames in plain words for the frame viewer: summary, details, hex dump
   monitor_helper.rs  the root capture helper: packet socket, channel hopping, injection test
-  frames.rs    pcap stream, radiotap and 802.11 decoding, probe request builder
+  frames.rs    pcap stream, radiotap and 802.11 decoding, air time, made-up frames for tests and --demo
   softap_ui.rs   Soft AP view: setup, internet switch, device monitor, activity log
   sites_ui.rs  Websites tab: per-device site list, grouping, filters, CSV export
   sites.rs     website log inspector (in the helper): DNS, TLS/QUIC server names, HTTP Host,
