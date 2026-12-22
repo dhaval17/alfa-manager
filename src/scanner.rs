@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::ap::AccessPoint;
 use crate::card;
 use crate::device::{self, InterfaceInfo};
-use crate::nl80211::{IfType, Nl80211, RegDomain};
+use crate::nl80211::{IfType, Nl80211, RegDomain, WiphyCaps};
 use crate::privileged::Action;
 
 /// How often the kernel's scan cache is re-read (cheap, no radio activity).
@@ -100,7 +100,7 @@ pub fn spawn(
                 scan: None,
                 pending_action: None,
                 card_status: None,
-                modes_by_phy: HashMap::new(),
+                caps_by_phy: HashMap::new(),
             }
             .run(cmd_rx, snap_tx, on_update)
         })
@@ -120,8 +120,9 @@ struct Worker {
     scan: Option<Status>,
     pending_action: Option<Action>,
     card_status: Option<Status>,
-    /// Supported interface modes per phy; hardware facts, so asked once.
-    modes_by_phy: HashMap<u32, Vec<IfType>>,
+    /// Supported modes and channels per phy. Asked once per phy, and again
+    /// after a country change (which can enable or disable channels).
+    caps_by_phy: HashMap<u32, WiphyCaps>,
 }
 
 impl Worker {
@@ -177,6 +178,9 @@ impl Worker {
                 Ok(msg) => Status::new(Level::Info, msg),
                 Err(msg) => Status::new(Level::Error, msg),
             });
+            if matches!(action, Action::SetCountry { .. }) {
+                self.caps_by_phy.clear(); // allowed channels may have changed
+            }
             if matches!(action, Action::SetMode { .. }) {
                 self.scan = None;
                 self.scan_requested = true; // fresh scan once back in managed mode
@@ -191,11 +195,12 @@ impl Worker {
                 .iter()
                 .map(|i| {
                     let mut info = InterfaceInfo::from_nl(i);
-                    info.supported_modes = self
-                        .modes_by_phy
+                    let caps = self
+                        .caps_by_phy
                         .entry(i.wiphy)
-                        .or_insert_with(|| nl.supported_iftypes(i.wiphy).unwrap_or_default())
-                        .clone();
+                        .or_insert_with(|| nl.wiphy_caps(i.wiphy).unwrap_or_default());
+                    info.supported_modes = caps.iftypes.clone();
+                    info.channels = caps.channels.clone();
                     info
                 })
                 .collect::<Vec<_>>(),

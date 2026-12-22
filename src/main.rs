@@ -6,7 +6,11 @@ mod app;
 mod card;
 mod card_ui;
 mod device;
+mod frames;
 mod history;
+mod monitor;
+mod monitor_helper;
+mod monitor_ui;
 mod netdev;
 mod nl80211;
 mod png;
@@ -94,6 +98,18 @@ fn main() -> ExitCode {
         }
     };
     if let Some(helper_args) = &args.helper {
+        // The long-running capture helper; everything else is a one-shot action.
+        if let [cmd, iface] = helper_args.as_slice()
+            && cmd == "monitor-session"
+        {
+            return match privileged::check_iface(iface) {
+                Ok(iface) => monitor_helper::run(&iface),
+                Err(e) => {
+                    eprintln!("error {e}");
+                    ExitCode::from(2)
+                }
+            };
+        }
         return privileged::helper_main(helper_args);
     }
     if args.list {

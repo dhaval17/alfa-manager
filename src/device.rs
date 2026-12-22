@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::ap::format_mac;
 use crate::netdev::{self, DriverInfo, Rfkill};
-use crate::nl80211::{IfType, Interface};
+use crate::nl80211::{ChannelInfo, IfType, Interface};
 
 /// USB id of the RTL8187L chip used by the Alfa AWUS036H.
 const RTL8187_USB_ID: (u16, u16) = (0x0bda, 0x8187);
@@ -31,6 +31,8 @@ pub struct InterfaceInfo {
     pub admin_up: bool,
     /// Modes the hardware supports (empty if unknown). Filled in by the scanner.
     pub supported_modes: Vec<IfType>,
+    /// Channels the hardware knows, with the country's restrictions.
+    pub channels: Vec<ChannelInfo>,
     /// Factory MAC address of the hardware.
     pub perm_mac: Option<[u8; 6]>,
     pub rfkill: Option<Rfkill>,
@@ -85,6 +87,7 @@ impl InterfaceInfo {
             operstate,
             admin_up,
             supported_modes: Vec::new(),
+            channels: Vec::new(),
             perm_mac: netdev::permanent_mac(iface.wiphy),
             rfkill: netdev::rfkill(iface.wiphy),
             driver_info: netdev::driver_info(&iface.name).ok(),

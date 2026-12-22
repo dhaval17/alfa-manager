@@ -15,6 +15,7 @@ use crate::ap::{self, AccessPoint, SecLevel};
 use crate::card_ui::CardForm;
 use crate::device::InterfaceInfo;
 use crate::history::{self, Entry, History};
+use crate::monitor_ui::MonitorView;
 use crate::nl80211::IfType;
 use crate::privileged::{self, Action};
 use crate::scanner::{self, Command, Level, Snapshot};
@@ -100,6 +101,8 @@ pub struct AlfaApp {
     confirm: Option<Confirm>,
     card_open: bool,
     card_form: CardForm,
+    /// Live capture view and session (monitor mode).
+    monitor: MonitorView,
     /// Changes apply without a password prompt (root or CAP_NET_ADMIN).
     direct: bool,
     shot: Option<Screenshot>,
@@ -147,6 +150,7 @@ impl AlfaApp {
             confirm: None,
             card_open: opts.card_open,
             card_form: CardForm::default(),
+            monitor: MonitorView::default(),
             direct: privileged::has_net_admin(),
             shot: opts.screenshot.map(|path| Screenshot {
                 path,
@@ -335,6 +339,10 @@ impl AlfaApp {
     }
 
     fn start_action(&mut self, action: Action) {
+        // Mode and MAC changes take the card down: end any capture first.
+        if matches!(action, Action::SetMode { .. } | Action::SetMac { .. }) {
+            self.monitor.stop();
+        }
         self.pending = Some((action.describe(), Instant::now()));
         self.send(Command::Card(action));
     }
@@ -468,10 +476,15 @@ impl AlfaApp {
             });
             return;
         }
-        if let Some(iface) = self.snap.selected_iface()
+        if let Some(iface) = self.snap.selected_iface().cloned()
             && iface.mode != IfType::Station
         {
-            mode_notice(ui, iface);
+            if iface.mode == IfType::Monitor {
+                let filter = self.filter.clone();
+                self.monitor.ui(ui, &iface, &filter);
+            } else {
+                mode_notice(ui, &iface);
+            }
             return;
         }
         if self.snap.refreshed.is_none() {
@@ -860,6 +873,16 @@ impl eframe::App for AlfaApp {
             }
         }
 
+        // A capture only makes sense on the selected card while it's in monitor mode.
+        if self.monitor.is_running()
+            && self
+                .snap
+                .selected_iface()
+                .is_none_or(|i| i.mode != IfType::Monitor)
+        {
+            self.monitor.stop();
+        }
+
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         if self.card_open {
@@ -1025,42 +1048,16 @@ fn security_color(level: SecLevel) -> Color32 {
 
 /// Shown instead of the AP table when the card isn't in managed mode.
 fn mode_notice(ui: &mut Ui, iface: &InterfaceInfo) {
-    if iface.mode != IfType::Monitor {
-        ui.add_space(40.0);
-        ui.vertical_centered(|ui| {
-            ui.heading(format!("{} is in {} mode", iface.name, iface.mode.as_str()));
-            ui.add_space(8.0);
-            if iface.mode == IfType::AdHoc {
-                ui.label("Join or create an ad-hoc network in Card settings (top right).");
-            }
-            ui.label(
-                RichText::new(
-                    "Listing access points needs managed mode: switch back in the top bar. \
-                     The session history is paused meanwhile.",
-                )
-                .weak(),
-            );
-        });
-        return;
-    }
     ui.add_space(40.0);
     ui.vertical_centered(|ui| {
-        ui.heading(format!("{} is in monitor mode", iface.name));
+        ui.heading(format!("{} is in {} mode", iface.name, iface.mode.as_str()));
         ui.add_space(8.0);
-        ui.label("The card is passively listening to raw 802.11 frames, so it can't scan for access points.");
-        let channel = iface
-            .freq
-            .and_then(ap::channel_from_freq)
-            .map(|c| format!(" (listening on channel {c})"))
-            .unwrap_or_default();
-        ui.label(format!(
-            "Capture with Wireshark, tcpdump or airodump-ng on {}{channel}.",
-            iface.name
-        ));
-        ui.add_space(8.0);
+        if iface.mode == IfType::AdHoc {
+            ui.label("Join or create an ad-hoc network in Card settings (top right).");
+        }
         ui.label(
             RichText::new(
-                "Switch back to Managed in the top bar to list access points again. \
+                "Listing access points needs managed mode: switch back in the top bar. \
                  The session history is paused meanwhile.",
             )
             .weak(),

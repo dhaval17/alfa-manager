@@ -31,22 +31,31 @@ const NL80211_CMD_REQ_SET_REG: u8 = 27;
 const NL80211_CMD_GET_REG: u8 = 31;
 const NL80211_CMD_JOIN_IBSS: u8 = 43;
 const NL80211_CMD_LEAVE_IBSS: u8 = 44;
+const NL80211_CMD_SET_CHANNEL: u8 = 65;
 
 const NL80211_ATTR_WIPHY: u16 = 1;
 const NL80211_ATTR_IFINDEX: u16 = 3;
 const NL80211_ATTR_IFNAME: u16 = 4;
+const NL80211_ATTR_WIPHY_BANDS: u16 = 22;
 const NL80211_ATTR_IFTYPE: u16 = 5;
 const NL80211_ATTR_MAC: u16 = 6;
 const NL80211_ATTR_SUPPORTED_IFTYPES: u16 = 32;
 const NL80211_ATTR_REG_ALPHA2: u16 = 33;
 const NL80211_ATTR_REG_RULES: u16 = 34;
 const NL80211_ATTR_WIPHY_FREQ: u16 = 38;
+const NL80211_ATTR_WIPHY_CHANNEL_TYPE: u16 = 39;
 const NL80211_ATTR_SCAN_SSIDS: u16 = 45;
 const NL80211_ATTR_BSS: u16 = 47;
 const NL80211_ATTR_SSID: u16 = 52;
 const NL80211_ATTR_WIPHY_TX_POWER_SETTING: u16 = 97;
 const NL80211_ATTR_WIPHY_TX_POWER_LEVEL: u16 = 98;
 const NL80211_ATTR_SPLIT_WIPHY_DUMP: u16 = 174;
+
+const NL80211_CHAN_NO_HT: u32 = 0;
+const NL80211_BAND_ATTR_FREQS: u16 = 1;
+const NL80211_FREQUENCY_ATTR_FREQ: u16 = 1;
+const NL80211_FREQUENCY_ATTR_DISABLED: u16 = 2;
+const NL80211_FREQUENCY_ATTR_NO_IR: u16 = 3;
 
 // enum nl80211_tx_power_setting
 const NL80211_TX_POWER_AUTOMATIC: u32 = 0;
@@ -132,6 +141,22 @@ pub struct Interface {
     pub txpower_mbm: Option<u32>,
     /// Network the interface is connected to / IBSS it joined.
     pub ssid: Option<Vec<u8>>,
+}
+
+/// A channel the hardware knows about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelInfo {
+    pub freq: u32,
+    /// Not usable under the current country rules.
+    pub disabled: bool,
+    /// Listen-only (no transmitting) under the current country rules.
+    pub no_ir: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WiphyCaps {
+    pub iftypes: Vec<IfType>,
+    pub channels: Vec<ChannelInfo>,
 }
 
 /// One frequency range of a regulatory domain.
@@ -286,37 +311,29 @@ impl Nl80211 {
         Ok(out)
     }
 
-    /// Interface modes the hardware behind `wiphy` supports (needs no privileges).
-    pub fn supported_iftypes(&mut self, wiphy: u32) -> io::Result<Vec<IfType>> {
+    /// What the hardware behind `wiphy` can do: interface modes and channels
+    /// (needs no privileges).
+    pub fn wiphy_caps(&mut self, wiphy: u32) -> io::Result<WiphyCaps> {
         let mut attrs = Vec::new();
         put_attr(&mut attrs, NL80211_ATTR_WIPHY, &wiphy.to_ne_bytes());
         // Split dumps keep big wiphys (many bands/channels) under the message size.
         put_attr(&mut attrs, NL80211_ATTR_SPLIT_WIPHY_DUMP, &[]);
         let replies = self.request(self.family, NLM_F_DUMP, NL80211_CMD_GET_WIPHY, 0, &attrs)?;
+        Ok(parse_wiphy_caps(&replies, wiphy))
+    }
 
-        let mut out = Vec::new();
-        for msg in &replies {
-            let mut this_wiphy = None;
-            let mut types = Vec::new();
-            for (ty, val) in attrs_iter(msg) {
-                match ty {
-                    NL80211_ATTR_WIPHY => this_wiphy = read_u32(val),
-                    // Nested flags: each attribute's type is an nl80211_iftype.
-                    NL80211_ATTR_SUPPORTED_IFTYPES => {
-                        types.extend(attrs_iter(val).map(|(t, _)| IfType::from_raw(u32::from(t))))
-                    }
-                    _ => {}
-                }
-            }
-            if this_wiphy == Some(wiphy) {
-                for t in types {
-                    if !out.contains(&t) {
-                        out.push(t);
-                    }
-                }
-            }
-        }
-        Ok(out)
+    /// Tune the interface (monitor mode) to a channel. Needs CAP_NET_ADMIN.
+    pub fn set_channel(&mut self, ifindex: u32, freq: u32) -> io::Result<()> {
+        let mut attrs = Vec::new();
+        put_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
+        put_attr(&mut attrs, NL80211_ATTR_WIPHY_FREQ, &freq.to_ne_bytes());
+        put_attr(
+            &mut attrs,
+            NL80211_ATTR_WIPHY_CHANNEL_TYPE,
+            &NL80211_CHAN_NO_HT.to_ne_bytes(),
+        );
+        self.request(self.family, 0, NL80211_CMD_SET_CHANNEL, 0, &attrs)?;
+        Ok(())
     }
 
     /// Change an interface's type (e.g. managed -> monitor). Needs
@@ -535,6 +552,66 @@ impl Nl80211 {
     }
 }
 
+fn parse_wiphy_caps(replies: &[Vec<u8>], wiphy: u32) -> WiphyCaps {
+    let mut caps = WiphyCaps::default();
+    for msg in replies {
+        if attrs_iter(msg)
+            .find(|(ty, _)| *ty == NL80211_ATTR_WIPHY)
+            .and_then(|(_, v)| read_u32(v))
+            != Some(wiphy)
+        {
+            continue;
+        }
+        for (ty, val) in attrs_iter(msg) {
+            match ty {
+                // Nested flags: each attribute's type is an nl80211_iftype.
+                NL80211_ATTR_SUPPORTED_IFTYPES => {
+                    for (t, _) in attrs_iter(val) {
+                        let t = IfType::from_raw(u32::from(t));
+                        if !caps.iftypes.contains(&t) {
+                            caps.iftypes.push(t);
+                        }
+                    }
+                }
+                // bands -> band -> FREQS -> freq entry -> FREQ/DISABLED/NO_IR
+                NL80211_ATTR_WIPHY_BANDS => {
+                    for (_, band) in attrs_iter(val) {
+                        for (bt, freqs) in attrs_iter(band) {
+                            if bt != NL80211_BAND_ATTR_FREQS {
+                                continue;
+                            }
+                            for (_, entry) in attrs_iter(freqs) {
+                                let mut ch = ChannelInfo {
+                                    freq: 0,
+                                    disabled: false,
+                                    no_ir: false,
+                                };
+                                for (ft, fv) in attrs_iter(entry) {
+                                    match ft {
+                                        NL80211_FREQUENCY_ATTR_FREQ => {
+                                            ch.freq = read_u32(fv).unwrap_or(0)
+                                        }
+                                        NL80211_FREQUENCY_ATTR_DISABLED => ch.disabled = true,
+                                        NL80211_FREQUENCY_ATTR_NO_IR => ch.no_ir = true,
+                                        _ => {}
+                                    }
+                                }
+                                if ch.freq != 0 && !caps.channels.iter().any(|c| c.freq == ch.freq)
+                                {
+                                    caps.channels.push(ch);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    caps.channels.sort_by_key(|c| c.freq);
+    caps
+}
+
 fn parse_reg(replies: &[Vec<u8>]) -> RegDomain {
     let mut reg = RegDomain::default();
     for msg in replies {
@@ -642,6 +719,50 @@ mod tests {
         }
         assert_eq!(IfType::Monitor.to_raw(), 6);
         assert_eq!(IfType::Station.to_raw(), 2);
+    }
+
+    #[test]
+    fn parses_wiphy_modes_and_channels() {
+        let freq = |f: u32, flags: &[u16]| {
+            let mut e = Vec::new();
+            put_attr(&mut e, NL80211_FREQUENCY_ATTR_FREQ, &f.to_ne_bytes());
+            for &fl in flags {
+                put_attr(&mut e, fl, &[]);
+            }
+            e
+        };
+        let mut freqs = Vec::new();
+        put_attr(&mut freqs, 0, &freq(2412, &[]));
+        put_attr(&mut freqs, 1, &freq(2467, &[NL80211_FREQUENCY_ATTR_NO_IR]));
+        put_attr(
+            &mut freqs,
+            2,
+            &freq(2484, &[NL80211_FREQUENCY_ATTR_DISABLED]),
+        );
+        let mut band = Vec::new();
+        put_attr(&mut band, NL80211_BAND_ATTR_FREQS, &freqs);
+        let mut bands = Vec::new();
+        put_attr(&mut bands, 0, &band);
+        let mut iftypes = Vec::new();
+        put_attr(&mut iftypes, 2, &[]);
+        put_attr(&mut iftypes, 6, &[]);
+
+        let mut msg1 = Vec::new(); // split dump: modes in one message...
+        put_attr(&mut msg1, NL80211_ATTR_WIPHY, &8u32.to_ne_bytes());
+        put_attr(&mut msg1, NL80211_ATTR_SUPPORTED_IFTYPES, &iftypes);
+        let mut msg2 = Vec::new(); // ...channels in another
+        put_attr(&mut msg2, NL80211_ATTR_WIPHY, &8u32.to_ne_bytes());
+        put_attr(&mut msg2, NL80211_ATTR_WIPHY_BANDS, &bands);
+        let mut other = Vec::new(); // a different phy is ignored
+        put_attr(&mut other, NL80211_ATTR_WIPHY, &4u32.to_ne_bytes());
+        put_attr(&mut other, NL80211_ATTR_WIPHY_BANDS, &bands);
+
+        let caps = parse_wiphy_caps(&[msg1, msg2, other], 8);
+        assert_eq!(caps.iftypes, vec![IfType::Station, IfType::Monitor]);
+        assert_eq!(caps.channels.len(), 3);
+        assert!(!caps.channels[0].disabled && !caps.channels[0].no_ir);
+        assert!(caps.channels[1].no_ir);
+        assert!(caps.channels[2].disabled);
     }
 
     #[test]

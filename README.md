@@ -2,8 +2,9 @@
 
 A small Rust desktop app for the **Alfa AWUS036H** (Realtek RTL8187L, USB `0bda:8187`).
 It lists nearby Wi-Fi access points with their signal quality, keeps a history of every AP heard
-during the session, switches the card between managed, monitor and ad-hoc mode, and manages TX
-power, country (regulatory domain), MAC address and radio state.
+during the session, switches the card between managed, monitor and ad-hoc mode, captures and
+analyses raw frames in monitor mode, and manages TX power, country (regulatory domain), MAC
+address and radio state.
 
 ## What it shows
 
@@ -78,14 +79,15 @@ The app talks to the kernel over **nl80211** directly (generic netlink, no extra
   if it scanned a moment ago; the status bar says so, and the next auto-scan tries again.
 
 To let the app start scans itself (faster, and works on interfaces NetworkManager doesn't manage),
-give the binary that one capability instead of running the GUI as root:
+give the binary these capabilities instead of running the GUI as root:
 
 ```bash
-sudo setcap cap_net_admin+ep target/release/alfa-manager
+sudo setcap cap_net_admin,cap_net_raw+ep target/release/alfa-manager
 ```
 
 Rebuilding replaces the binary, so run `setcap` again after each `cargo build`.
-The same capability also lets every card change below apply without a password prompt.
+`cap_net_admin` also lets every card change below apply without a password prompt, and
+`cap_net_raw` lets monitor-mode captures start without one.
 
 ## Monitor and ad-hoc mode
 
@@ -106,8 +108,9 @@ Switching to **Managed** does the reverse and hands the card back to NetworkMana
   disconnects it (pick the wrong card and you lose your internet connection).
 - Outside managed mode the AP table is replaced by a notice, *Scan now* is disabled and the
   session history is **paused** (APs aren't marked gone just because the card stopped scanning).
-- In monitor mode, capture with your usual tools on the same interface, e.g. Wireshark,
-  `tcpdump -i <if>` or `airodump-ng <if>`.
+- In monitor mode the main area becomes the **monitor view** (next section). You can also
+  capture with your usual tools on the same interface, e.g. Wireshark, `tcpdump -i <if>` or
+  `airodump-ng <if>`.
 - In ad-hoc mode, join or create a network in **Card settings** (below).
 
 To undo by hand if anything gets stuck:
@@ -116,6 +119,33 @@ To undo by hand if anything gets stuck:
 IF=wlan0  # your card's interface name, as shown in the app's interface picker
 sudo ip link set $IF down && sudo iw dev $IF set type managed && sudo ip link set $IF up && nmcli device set $IF managed yes
 ```
+
+## Monitor view
+
+With the card in monitor mode, press **▶ Start capture**. Reading raw frames needs root, so this
+asks for your password once per capture (not per channel change).
+
+| Part | What it does |
+|------|--------------|
+| Channel | *Hop all channels* (the ones the card and your country allow), *Hop 1, 6, 11*, or lock to one channel. Set how long to stay on each channel while hopping |
+| ● Record | Saves frames to `~/alfa-captures/capture-YYYYMMDD-HHMMSS.pcap` (radiotap + 802.11, opens in Wireshark). *Open folder* shows it |
+| Injection test | Sends 5 broadcast probe requests (what any Wi-Fi device sends when looking for networks) on the current channel and counts the replies addressed to this card. Replies mean injection works |
+| Counters | Frames per second and totals by type: beacons, probe requests/responses, data, control, join (auth/association), deauth/disassociation, corrupt |
+| Channel bars | Frames heard per channel this session; the tuned channel is green |
+| Access points | SSID, BSSID, channel (as the AP announces it), signal, security, beacon and data counts, clients, deauth frames. Hidden networks are **revealed** when a probe response or a device joining names them |
+| Clients | Devices exchanging data with an AP: which AP, signal, frame count, and the networks they've asked for |
+| Probe requests | Devices looking for networks and the names they asked for. `random` marks a locally administered (randomised) MAC, which phones use while searching |
+
+How it works: the app runs itself as `alfa-manager --helper monitor-session <iface>` through
+pkexec. That helper only accepts a wireless interface already in monitor mode, streams frames to
+the app as pcap, and takes four commands (`channel`, `hop`, `inject`, `quit`), each strictly
+checked. When the app stops the capture or quits, it closes the helper's input and the helper
+exits, so nothing is left running as root. Decoding, statistics and the recording all happen in
+the app, as your user.
+
+A deauth count that keeps climbing on one AP can mean someone is knocking devices off that
+network. Only capture where you're allowed to; contents of protected networks stay encrypted, and
+the app only reads frame headers and network names.
 
 ## Card settings
 
@@ -158,6 +188,10 @@ src/
   main.rs      CLI flags, window setup, --list output
   app.rs       egui UI: toolbar, AP table, session history pane, status bar
   card_ui.rs   Card settings side panel (status, TX power, country, MAC, ad-hoc)
+  monitor_ui.rs  monitor view: capture controls, counters, channel bars, AP/client/probe tables
+  monitor.rs   capture session (helper process, pcap recording) and frame statistics
+  monitor_helper.rs  the root capture helper: packet socket, channel hopping, injection test
+  frames.rs    pcap stream, radiotap and 802.11 decoding, probe request builder
   history.rs   in-memory session history: per-AP samples, best signal, first/last seen
   card.rs      runs card changes; NetworkManager hand-off around mode switches
   privileged.rs  the root-only actions: strict validation, in-process or via pkexec helper

@@ -175,7 +175,7 @@ pub fn parse_mode(s: &str) -> Option<IfType> {
     }
 }
 
-fn check_iface(name: &str) -> Result<String, String> {
+pub fn check_iface(name: &str) -> Result<String, String> {
     let ok = !name.is_empty()
         && name.len() < libc::IFNAMSIZ
         && name
