@@ -599,11 +599,18 @@ cargo test
   unplugged card can leave some behind; a reboot resets most of them, and the sections above
   show how to undo the rest by hand. Pick the right card: switching the card that carries your
   internet connection disconnects it.
-- **Use it lawfully.** Capturing Wi-Fi traffic, transmitting test frames, running an open access
-  point and logging which websites devices visit are restricted or illegal in many places
-  without permission. Use these features only on networks and devices you own or have explicit
-  permission to test or monitor. Set your real country so the card stays within the channels and
+- **Use it only with authorization.** Wi-Fi scanning and monitor-mode capture can reveal nearby
+  network names, device identifiers, probe requests and other frame metadata; unencrypted traffic
+  may expose contents as well. Encryption does not make it appropriate to collect traffic without
+  permission. Capture, analyze or retain traffic only on networks and devices you own, or where
+  you have clear, explicit authorization from the network owner and affected users. Do not use
+  this app to spy on people, track devices, inspect private communications, collect credentials,
+  or disrupt networks. Active test transmissions also require authorization. Laws vary by
+  location; check the rules that apply before using these features.
+- **Respect users' privacy.** The soft AP is open and unencrypted, and its website log records the
+  names of sites devices visit. Clearly tell users what is monitored and logged before they
+  connect, obtain their consent, and provide a way to opt out. Collect only what is needed to
+  perform an authorized test, restrict access to captures and logs, and delete them when the test
+  is finished. Do not publish or share data that could identify people or reveal their activity.
+- **Follow radio regulations.** Set your real country so the card stays within the channels and
   transmit power allowed where you are.
-- **Privacy of others.** The soft AP is an open, unencrypted network and its website log shows
-  the names of sites people visit. Tell people using it that it's monitored, and delete exports
-  and troubleshooting captures you no longer need.
