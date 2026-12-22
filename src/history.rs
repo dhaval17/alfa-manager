@@ -67,11 +67,11 @@ impl History {
         if snap.error.is_some() {
             return;
         }
-        // Monitor mode can't scan, so "not listed" wouldn't mean "out of
-        // range": pause instead of marking everything gone.
+        // Only managed mode scans, so in monitor/ad-hoc mode "not listed"
+        // wouldn't mean "out of range": pause instead of marking things gone.
         if snap
             .selected_iface()
-            .is_some_and(|i| i.mode == IfType::Monitor)
+            .is_some_and(|i| i.mode != IfType::Station)
         {
             self.paused.insert(iface.to_string());
             return;
@@ -282,6 +282,7 @@ mod tests {
             mac: [0; 6],
             freq: None,
             txpower_mbm: None,
+            ssid: None,
         })];
         h.record(&paused);
         assert!(entry(&h, 1).in_range, "not marked gone while paused");

@@ -2,7 +2,8 @@
 
 A small Rust desktop app for the **Alfa AWUS036H** (Realtek RTL8187L, USB `0bda:8187`).
 It lists nearby Wi-Fi access points with their signal quality, keeps a history of every AP heard
-during the session, and switches the card between managed and monitor mode.
+during the session, switches the card between managed, monitor and ad-hoc mode, and manages TX
+power, country (regulatory domain), MAC address and radio state.
 
 ## What it shows
 
@@ -62,6 +63,7 @@ cargo build --release
 ```text
 -i, --iface <NAME>       use this interface instead of auto-detecting the Alfa card
 -l, --list               print the AP list to the terminal (no window), e.g. over SSH
+    --card               open the Card settings panel at start
     --screenshot <FILE>  open the window, save a PNG once results are in, then exit
     --screenshot-delay <SECS>  how long to run before that screenshot (default 4)
 ```
@@ -83,18 +85,18 @@ sudo setcap cap_net_admin+ep target/release/alfa-manager
 ```
 
 Rebuilding replaces the binary, so run `setcap` again after each `cargo build`.
-The same capability also lets the app switch modes without a password prompt.
+The same capability also lets every card change below apply without a password prompt.
 
-## Monitor mode
+## Monitor and ad-hoc mode
 
-The **Mode: Managed | Monitor** toggle in the top bar switches the selected card. Modes the
-hardware doesn't support are greyed out; the info line lists what it supports.
+The **Mode: Managed | Monitor | Ad-hoc** toggle in the top bar switches the selected card. Modes
+the hardware doesn't support are greyed out; the info line lists what it supports.
 
-Switching to **Monitor**:
+Switching to **Monitor** (or **Ad-hoc**):
 
 1. tells NetworkManager to stop managing the card (`nmcli device set <if> managed no`, runtime
    only: a reboot undoes it),
-2. brings the interface down, sets its type to monitor, and brings it back up.
+2. brings the interface down, sets its new type, and brings it back up.
 
 Switching to **Managed** does the reverse and hands the card back to NetworkManager, then scans.
 
@@ -102,10 +104,11 @@ Switching to **Managed** does the reverse and hands the card back to NetworkMana
   the normal desktop password prompt. Cancelling it leaves the card as it was.
 - If the card is connected to a network, the app asks before switching, since switching
   disconnects it (pick the wrong card and you lose your internet connection).
-- In monitor mode the AP table is replaced by a notice, *Scan now* is disabled and the session
-  history is **paused** (APs aren't marked gone just because the card stopped scanning).
-- Capture with your usual tools on the same interface, e.g. Wireshark, `tcpdump -i <if>`
-  or `airodump-ng <if>`.
+- Outside managed mode the AP table is replaced by a notice, *Scan now* is disabled and the
+  session history is **paused** (APs aren't marked gone just because the card stopped scanning).
+- In monitor mode, capture with your usual tools on the same interface, e.g. Wireshark,
+  `tcpdump -i <if>` or `airodump-ng <if>`.
+- In ad-hoc mode, join or create a network in **Card settings** (below).
 
 To undo by hand if anything gets stuck:
 
@@ -113,6 +116,35 @@ To undo by hand if anything gets stuck:
 IF=wlan0  # your card's interface name, as shown in the app's interface picker
 sudo ip link set $IF down && sudo iw dev $IF set type managed && sudo ip link set $IF up && nmcli device set $IF managed yes
 ```
+
+## Card settings
+
+The **Card settings** button (top right) opens a side panel for the selected card.
+
+| Section     | What you can do |
+|-------------|-----------------|
+| Status      | Driver and kernel version, firmware, USB id and port, supported modes, connected network, channel. **Radio** shows rfkill state, with an *Unblock* button for a software block (airplane mode); a hardware switch can only be flipped by hand |
+| TX power    | *Automatic* or a *Fixed* 0–30 dBm, with the current value and the country's limit. The kernel caps anything above the limit |
+| Country     | The current regulatory domain (`00` = the restrictive world default) and its rules in plain words: allowed frequency ranges, max power, passive-only and radar (DFS) ranges. Set a two-letter code such as `IN` or `US` |
+| MAC address | Current and factory address, *Randomize* (optionally keeping the vendor prefix), set your own, or *Restore factory* |
+| Ad-hoc      | In ad-hoc mode: join or create an open network by name and channel 1–13, and leave it |
+
+Things to know:
+
+- **Use your real country.** It decides which channels and power levels are legal where you are.
+  The setting applies to all Wi-Fi cards and resets at reboot. A connected access point can also
+  advertise a country that the kernel takes into account.
+- **TX power on the AWUS036H:** the `rtl8187` driver sets power from the card's factory
+  calibration and doesn't apply user limits, so on this card the setting only changes the value
+  the kernel reports. It works on cards whose drivers support it.
+- **MAC changes** briefly take the card down and aren't saved: replugging or rebooting restores the
+  factory address, and NetworkManager may apply its own MAC policy when it connects.
+- **Ad-hoc networks** are open (no encryption) and get no IP address automatically: give each
+  device one yourself, e.g. `sudo ip addr add 10.42.0.1/24 dev <if>`.
+- Mode and MAC changes on a **connected** card ask for confirmation first, since they disconnect it.
+- Every change except *Unblock* needs root, so without `CAP_NET_ADMIN` you'll get the password
+  prompt each time. The app re-runs itself as `alfa-manager --helper <action> <args>` through
+  pkexec; the helper only accepts these few actions, strictly checked, on a real wireless interface.
 
 ## Limits of this adapter
 
@@ -125,10 +157,14 @@ The AWUS036H is 2.4 GHz-only, 802.11b/g. The in-kernel `rtl8187` driver supports
 src/
   main.rs      CLI flags, window setup, --list output
   app.rs       egui UI: toolbar, AP table, session history pane, status bar
+  card_ui.rs   Card settings side panel (status, TX power, country, MAC, ad-hoc)
   history.rs   in-memory session history: per-AP samples, best signal, first/last seen
-  mode.rs      managed/monitor switching: NetworkManager hand-off, pkexec helper, link up/down
+  card.rs      runs card changes; NetworkManager hand-off around mode switches
+  privileged.rs  the root-only actions: strict validation, in-process or via pkexec helper
+  netdev.rs    ioctls (link up/down, MAC), ethtool driver info, rfkill, MAC helpers
   scanner.rs   background thread: refresh every 1 s, scan on interval, NetworkManager fallback
-  nl80211.rs   minimal generic-netlink/nl80211 client (interfaces, modes, scan dump, trigger)
+  nl80211.rs   minimal generic-netlink/nl80211 client (interfaces, modes, scan, TX power,
+               regulatory domain, ad-hoc)
   ap.rs        802.11 information-element decoding: SSID, RSN/WPA, HT/VHT/HE, quality %
   device.rs    interface details from sysfs (driver, USB id), Alfa detection
   png.rs       tiny PNG writer for --screenshot

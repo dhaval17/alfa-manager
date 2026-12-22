@@ -3,11 +3,14 @@
 
 mod ap;
 mod app;
+mod card;
+mod card_ui;
 mod device;
 mod history;
-mod mode;
+mod netdev;
 mod nl80211;
 mod png;
+mod privileged;
 mod scanner;
 
 use std::path::PathBuf;
@@ -26,6 +29,7 @@ USAGE:
 OPTIONS:
     -i, --iface <NAME>      Interface to use (default: the Alfa AWUS036H if present)
     -l, --list              Print the access points to the terminal instead of opening a window
+        --card              Open the Card settings panel at start
         --screenshot <FILE> Open the window, save a PNG of it once results are in, then exit
         --screenshot-delay <SECS>
                             How long to run before taking that screenshot (default 4)
@@ -37,7 +41,8 @@ struct Args {
     list: bool,
     screenshot: Option<PathBuf>,
     screenshot_delay: Duration,
-    set_mode: Option<(String, String)>,
+    helper: Option<Vec<String>>,
+    card: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -46,19 +51,20 @@ fn parse_args() -> Result<Args, String> {
         list: false,
         screenshot: None,
         screenshot_delay: Duration::from_secs(4),
-        set_mode: None,
+        helper: None,
+        card: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            // Internal: the privileged mode switch, run through pkexec.
-            "--set-mode" => {
-                let iface = it.next().ok_or("--set-mode needs an interface")?;
-                let mode = it.next().ok_or("--set-mode needs a mode")?;
-                args.set_mode = Some((iface, mode));
+            // Internal: privileged card changes, run as root through pkexec.
+            // Everything after it belongs to the helper.
+            "--helper" => {
+                args.helper = Some(it.by_ref().collect());
             }
             "-i" | "--iface" => args.iface = Some(it.next().ok_or("--iface needs a name")?),
             "-l" | "--list" => args.list = true,
+            "--card" => args.card = true,
             "--screenshot" => {
                 args.screenshot = Some(it.next().ok_or("--screenshot needs a file")?.into())
             }
@@ -87,8 +93,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Some((iface, mode)) = &args.set_mode {
-        return mode::helper_main(iface, mode);
+    if let Some(helper_args) = &args.helper {
+        return privileged::helper_main(helper_args);
     }
     if args.list {
         return list(args.iface);
@@ -106,6 +112,7 @@ fn main() -> ExitCode {
         iface: args.iface,
         screenshot: args.screenshot,
         screenshot_delay: args.screenshot_delay,
+        card_open: args.card,
     };
     let result = eframe::run_native(
         "Alfa Manager",
@@ -139,6 +146,9 @@ fn list(iface: Option<String>) -> ExitCode {
     }
     if let Some(iface) = snap.selected_iface() {
         println!("{}  ·  {}", iface.label(), iface.details());
+    }
+    if let Some(reg) = &snap.reg {
+        println!("Country (regulatory domain): {}", reg.alpha2);
     }
     if let Some(scan) = &snap.scan {
         println!("{}", scan.text);

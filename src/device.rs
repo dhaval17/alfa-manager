@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::ap::format_mac;
+use crate::netdev::{self, DriverInfo, Rfkill};
 use crate::nl80211::{IfType, Interface};
 
 /// USB id of the RTL8187L chip used by the Alfa AWUS036H.
@@ -30,6 +31,12 @@ pub struct InterfaceInfo {
     pub admin_up: bool,
     /// Modes the hardware supports (empty if unknown). Filled in by the scanner.
     pub supported_modes: Vec<IfType>,
+    /// Factory MAC address of the hardware.
+    pub perm_mac: Option<[u8; 6]>,
+    pub rfkill: Option<Rfkill>,
+    pub driver_info: Option<DriverInfo>,
+    /// Connected network (managed) or joined ad-hoc network.
+    pub ssid: Option<String>,
 }
 
 impl InterfaceInfo {
@@ -78,7 +85,19 @@ impl InterfaceInfo {
             operstate,
             admin_up,
             supported_modes: Vec::new(),
+            perm_mac: netdev::permanent_mac(iface.wiphy),
+            rfkill: netdev::rfkill(iface.wiphy),
+            driver_info: netdev::driver_info(&iface.name).ok(),
+            ssid: iface
+                .ssid
+                .as_ref()
+                .map(|s| String::from_utf8_lossy(s).into_owned()),
         }
+    }
+
+    /// Running on a MAC other than the factory one?
+    pub fn mac_changed(&self) -> bool {
+        self.perm_mac.is_some_and(|p| p != self.mac)
     }
 
     /// Whether the hardware can do `mode` (true when unknown, so we still try).

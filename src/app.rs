@@ -12,9 +12,11 @@ use eframe::egui::{
 use egui_extras::{Column, TableBuilder};
 
 use crate::ap::{self, AccessPoint, SecLevel};
+use crate::card_ui::CardForm;
 use crate::device::InterfaceInfo;
 use crate::history::{self, Entry, History};
 use crate::nl80211::IfType;
+use crate::privileged::{self, Action};
 use crate::scanner::{self, Command, Level, Snapshot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,6 +76,8 @@ pub struct Options {
     pub iface: Option<String>,
     pub screenshot: Option<PathBuf>,
     pub screenshot_delay: Duration,
+    /// Open the Card settings panel at start.
+    pub card_open: bool,
 }
 
 pub struct AlfaApp {
@@ -90,17 +94,21 @@ pub struct AlfaApp {
     history_gone_only: bool,
     hsort: HistSort,
     hsort_desc: bool,
-    /// Mode switch in flight: target mode and when it was requested.
-    mode_pending: Option<(IfType, Instant)>,
-    /// Waiting for the user to confirm switching a connected interface.
-    confirm_mode: Option<ConfirmMode>,
+    /// Card change in flight: what it is and when it was requested.
+    pending: Option<(String, Instant)>,
+    /// Waiting for the user to confirm a change that would disconnect.
+    confirm: Option<Confirm>,
+    card_open: bool,
+    card_form: CardForm,
+    /// Changes apply without a password prompt (root or CAP_NET_ADMIN).
+    direct: bool,
     shot: Option<Screenshot>,
 }
 
-struct ConfirmMode {
-    iface: String,
-    mode: IfType,
-    network: Option<String>,
+struct Confirm {
+    action: Action,
+    title: String,
+    body: String,
 }
 
 /// `--screenshot FILE`: save a PNG of the window once data is in, then quit.
@@ -135,8 +143,11 @@ impl AlfaApp {
             history_gone_only: true,
             hsort: HistSort::LastSeen,
             hsort_desc: true,
-            mode_pending: None,
-            confirm_mode: None,
+            pending: None,
+            confirm: None,
+            card_open: opts.card_open,
+            card_form: CardForm::default(),
+            direct: privileged::has_net_admin(),
             shot: opts.screenshot.map(|path| Screenshot {
                 path,
                 started: Instant::now(),
@@ -180,9 +191,9 @@ impl AlfaApp {
             }
 
             let iface = self.snap.selected_iface().cloned();
-            let monitor = iface.as_ref().is_some_and(|i| i.mode == IfType::Monitor);
+            let managed = iface.as_ref().is_none_or(|i| i.mode == IfType::Station);
             let scan = ui
-                .add_enabled(!monitor, egui::Button::new("Scan now"))
+                .add_enabled(managed, egui::Button::new("Scan now"))
                 .on_disabled_hover_text("Scanning needs managed mode");
             if scan.clicked() {
                 self.send(Command::ScanNow);
@@ -208,6 +219,10 @@ impl AlfaApp {
                 ui.separator();
                 self.mode_buttons(ui, iface);
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.toggle_value(&mut self.card_open, "Card settings")
+                    .on_hover_text("TX power, country, MAC address, ad-hoc network, radio status");
+            });
         });
 
         if let Some(iface) = self.snap.selected_iface() {
@@ -233,9 +248,9 @@ impl AlfaApp {
         ui.add_space(4.0);
     }
 
-    /// Managed | Monitor toggle for the selected interface.
+    /// Managed | Monitor | Ad-hoc toggle for the selected interface.
     fn mode_buttons(&mut self, ui: &mut Ui, iface: &InterfaceInfo) {
-        const MODES: [(IfType, &str, &str); 2] = [
+        const MODES: [(IfType, &str, &str); 3] = [
             (
                 IfType::Station,
                 "Managed",
@@ -249,9 +264,15 @@ impl AlfaApp {
                  Disconnects the card and takes it away from NetworkManager.\n\
                  Asks for your password unless the app has CAP_NET_ADMIN.",
             ),
+            (
+                IfType::AdHoc,
+                "Ad-hoc",
+                "Device-to-device network without an access point (IBSS).\n\
+                 Join or create one in Card settings. Takes the card away from NetworkManager.",
+            ),
         ];
         ui.label("Mode");
-        let busy = self.mode_pending.is_some();
+        let busy = self.pending.is_some();
         for (mode, label, tip) in MODES {
             let current = iface.mode == mode;
             let supported = iface.supports(mode);
@@ -268,7 +289,13 @@ impl AlfaApp {
                 ))
             };
             if resp.clicked() && !current {
-                self.request_mode(iface, mode);
+                self.request_action(
+                    iface,
+                    Action::SetMode {
+                        iface: iface.name.clone(),
+                        mode,
+                    },
+                );
             }
         }
         if busy {
@@ -276,45 +303,54 @@ impl AlfaApp {
         }
     }
 
-    fn request_mode(&mut self, iface: &InterfaceInfo, mode: IfType) {
-        if iface.is_connected() {
-            let network = self
-                .snap
-                .aps
-                .iter()
-                .find(|a| a.associated)
-                .map(|a| a.ssid_display().to_string());
-            self.confirm_mode = Some(ConfirmMode {
-                iface: iface.name.clone(),
-                mode,
-                network,
+    /// Run a card change, first asking if it would drop a live connection
+    /// (mode and MAC changes take the card down).
+    fn request_action(&mut self, iface: &InterfaceInfo, action: Action) {
+        let disconnects = matches!(action, Action::SetMode { .. } | Action::SetMac { .. });
+        if disconnects && iface.is_connected() {
+            let to = iface
+                .ssid
+                .as_ref()
+                .map(|n| format!(" to \"{n}\""))
+                .unwrap_or_default();
+            let title = match &action {
+                Action::SetMode { mode, .. } => {
+                    format!("Switch {} to {} mode?", iface.name, mode.as_str())
+                }
+                _ => format!("Change the MAC address of {}?", iface.name),
+            };
+            let body = format!(
+                "{} is connected{to}. This will disconnect it; if it's your internet \
+                 connection, you'll lose it until it reconnects or you switch back.",
+                iface.name
+            );
+            self.confirm = Some(Confirm {
+                action,
+                title,
+                body,
             });
         } else {
-            self.start_mode_switch(iface.name.clone(), mode);
+            self.start_action(action);
         }
     }
 
-    fn start_mode_switch(&mut self, iface: String, mode: IfType) {
-        self.mode_pending = Some((mode, Instant::now()));
-        self.send(Command::SetMode { iface, mode });
+    fn start_action(&mut self, action: Action) {
+        self.pending = Some((action.describe(), Instant::now()));
+        self.send(Command::Card(action));
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
-        let Some(c) = &self.confirm_mode else { return };
-        let (iface, mode, network) = (c.iface.clone(), c.mode, c.network.clone());
-        let resp = egui::Modal::new(egui::Id::unique("confirm_mode")).show(ctx, |ui| {
+        let Some(c) = &self.confirm else { return };
+        let (title, body) = (c.title.clone(), c.body.clone());
+        let resp = egui::Modal::new(egui::Id::unique("confirm_action")).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.heading(format!("Switch {iface} to {} mode?", mode.as_str()));
+            ui.heading(&title);
             ui.add_space(8.0);
-            let to = network.map(|n| format!(" to \"{n}\"")).unwrap_or_default();
-            ui.label(format!(
-                "{iface} is connected{to}. Switching it will disconnect it; \
-                 if this is your internet connection, you'll lose it until you switch back."
-            ));
+            ui.label(&body);
             ui.add_space(12.0);
             let mut choice = None;
             ui.horizontal(|ui| {
-                if ui.button(format!("Switch to {}", mode.as_str())).clicked() {
+                if ui.button("Continue").clicked() {
                     choice = Some(true);
                 }
                 if ui.button("Cancel").clicked() {
@@ -325,29 +361,51 @@ impl AlfaApp {
         });
         match resp.inner {
             Some(true) => {
-                self.confirm_mode = None;
-                self.start_mode_switch(iface, mode);
+                if let Some(c) = self.confirm.take() {
+                    self.start_action(c.action);
+                }
             }
-            Some(false) => self.confirm_mode = None,
-            None if resp.should_close() => self.confirm_mode = None,
+            Some(false) => self.confirm = None,
+            None if resp.should_close() => self.confirm = None,
             None => {}
+        }
+    }
+
+    /// Right-hand panel; returns nothing, but may start a card change.
+    fn card_panel(&mut self, ui: &mut Ui) {
+        let Some(iface) = self.snap.selected_iface().cloned() else {
+            ui.label("No wireless interface selected.");
+            return;
+        };
+        let requested = egui::ScrollArea::vertical()
+            .show(ui, |ui| {
+                self.card_form.ui(
+                    ui,
+                    &iface,
+                    self.snap.reg.as_ref(),
+                    self.pending.is_some(),
+                    self.direct,
+                )
+            })
+            .inner;
+        if let Some(action) = requested {
+            self.request_action(&iface, action);
         }
     }
 
     fn status_bar(&self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if let Some((mode, _)) = self.mode_pending {
+            if let Some((what, _)) = &self.pending {
                 ui.spinner();
                 ui.label(format!(
-                    "Switching to {} mode... approve the password prompt if one appears",
-                    mode.as_str()
+                    "{what}... approve the password prompt if one appears"
                 ));
-            } else if let Some(st) = [self.snap.scan.as_ref(), self.snap.mode.as_ref()]
+            } else if let Some(st) = [self.snap.scan.as_ref(), self.snap.card.as_ref()]
                 .into_iter()
                 .flatten()
                 .max_by_key(|s| s.at)
             {
-                // Whichever happened last: a scan request or a mode switch.
+                // Whichever happened last: a scan request or a card change.
                 let color = level_color(ui, st.level);
                 ui.label(RichText::new(&st.text).color(color));
                 ui.label(RichText::new(format!("({} ago)", ago(st.at.elapsed()))).weak());
@@ -411,9 +469,9 @@ impl AlfaApp {
             return;
         }
         if let Some(iface) = self.snap.selected_iface()
-            && iface.mode == IfType::Monitor
+            && iface.mode != IfType::Station
         {
-            monitor_notice(ui, iface);
+            mode_notice(ui, iface);
             return;
         }
         if self.snap.refreshed.is_none() {
@@ -795,15 +853,22 @@ impl eframe::App for AlfaApp {
             self.history.record(&snap);
             self.snap = snap;
             // The worker reports back once the switch (and any prompt) is done.
-            if let (Some((_, asked)), Some(done)) = (self.mode_pending, self.snap.mode.as_ref())
-                && done.at >= asked
+            if let (Some((_, asked)), Some(done)) = (&self.pending, self.snap.card.as_ref())
+                && done.at >= *asked
             {
-                self.mode_pending = None;
+                self.pending = None;
             }
         }
 
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        if self.card_open {
+            egui::Panel::right("card")
+                .resizable(true)
+                .default_size(360.0)
+                .min_size(300.0)
+                .show(ui, |ui| self.card_panel(ui));
+        }
         if self.history_open {
             egui::Panel::bottom("history")
                 .resizable(true)
@@ -958,8 +1023,26 @@ fn security_color(level: SecLevel) -> Color32 {
     }
 }
 
-/// Shown instead of the AP table while the card is in monitor mode.
-fn monitor_notice(ui: &mut Ui, iface: &InterfaceInfo) {
+/// Shown instead of the AP table when the card isn't in managed mode.
+fn mode_notice(ui: &mut Ui, iface: &InterfaceInfo) {
+    if iface.mode != IfType::Monitor {
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| {
+            ui.heading(format!("{} is in {} mode", iface.name, iface.mode.as_str()));
+            ui.add_space(8.0);
+            if iface.mode == IfType::AdHoc {
+                ui.label("Join or create an ad-hoc network in Card settings (top right).");
+            }
+            ui.label(
+                RichText::new(
+                    "Listing access points needs managed mode: switch back in the top bar. \
+                     The session history is paused meanwhile.",
+                )
+                .weak(),
+            );
+        });
+        return;
+    }
     ui.add_space(40.0);
     ui.vertical_centered(|ui| {
         ui.heading(format!("{} is in monitor mode", iface.name));

@@ -22,10 +22,15 @@ const CTRL_ATTR_FAMILY_ID: u16 = 1;
 const CTRL_ATTR_FAMILY_NAME: u16 = 2;
 
 const NL80211_CMD_GET_WIPHY: u8 = 1;
+const NL80211_CMD_SET_WIPHY: u8 = 2;
 const NL80211_CMD_GET_INTERFACE: u8 = 5;
 const NL80211_CMD_SET_INTERFACE: u8 = 6;
 const NL80211_CMD_GET_SCAN: u8 = 32;
 const NL80211_CMD_TRIGGER_SCAN: u8 = 33;
+const NL80211_CMD_REQ_SET_REG: u8 = 27;
+const NL80211_CMD_GET_REG: u8 = 31;
+const NL80211_CMD_JOIN_IBSS: u8 = 43;
+const NL80211_CMD_LEAVE_IBSS: u8 = 44;
 
 const NL80211_ATTR_WIPHY: u16 = 1;
 const NL80211_ATTR_IFINDEX: u16 = 3;
@@ -33,11 +38,31 @@ const NL80211_ATTR_IFNAME: u16 = 4;
 const NL80211_ATTR_IFTYPE: u16 = 5;
 const NL80211_ATTR_MAC: u16 = 6;
 const NL80211_ATTR_SUPPORTED_IFTYPES: u16 = 32;
+const NL80211_ATTR_REG_ALPHA2: u16 = 33;
+const NL80211_ATTR_REG_RULES: u16 = 34;
 const NL80211_ATTR_WIPHY_FREQ: u16 = 38;
 const NL80211_ATTR_SCAN_SSIDS: u16 = 45;
 const NL80211_ATTR_BSS: u16 = 47;
+const NL80211_ATTR_SSID: u16 = 52;
+const NL80211_ATTR_WIPHY_TX_POWER_SETTING: u16 = 97;
 const NL80211_ATTR_WIPHY_TX_POWER_LEVEL: u16 = 98;
 const NL80211_ATTR_SPLIT_WIPHY_DUMP: u16 = 174;
+
+// enum nl80211_tx_power_setting
+const NL80211_TX_POWER_AUTOMATIC: u32 = 0;
+const NL80211_TX_POWER_FIXED: u32 = 2;
+
+// enum nl80211_reg_rule_attr
+const NL80211_ATTR_REG_RULE_FLAGS: u16 = 1;
+const NL80211_ATTR_FREQ_RANGE_START: u16 = 2;
+const NL80211_ATTR_FREQ_RANGE_END: u16 = 3;
+const NL80211_ATTR_FREQ_RANGE_MAX_BW: u16 = 4;
+const NL80211_ATTR_POWER_RULE_MAX_EIRP: u16 = 6;
+
+/// Regulatory rule flags (`enum nl80211_reg_rule_flags`).
+pub const RRF_NO_OFDM: u32 = 1 << 0;
+pub const RRF_DFS: u32 = 1 << 4;
+pub const RRF_NO_IR: u32 = 1 << 7;
 
 const NL80211_BSS_BSSID: u16 = 1;
 const NL80211_BSS_FREQUENCY: u16 = 2;
@@ -105,6 +130,26 @@ pub struct Interface {
     pub mac: [u8; 6],
     pub freq: Option<u32>,
     pub txpower_mbm: Option<u32>,
+    /// Network the interface is connected to / IBSS it joined.
+    pub ssid: Option<Vec<u8>>,
+}
+
+/// One frequency range of a regulatory domain.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RegRule {
+    pub start_khz: u32,
+    pub end_khz: u32,
+    pub max_bw_khz: u32,
+    pub max_eirp_mbm: u32,
+    pub flags: u32,
+}
+
+/// The kernel's current regulatory domain (country rules).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RegDomain {
+    /// ISO country code, or "00" for the restrictive world domain.
+    pub alpha2: String,
+    pub rules: Vec<RegRule>,
 }
 
 /// One entry of the kernel's BSS (scan result) cache, undecoded.
@@ -214,6 +259,7 @@ impl Nl80211 {
                 mac: [0; 6],
                 freq: None,
                 txpower_mbm: None,
+                ssid: None,
             };
             for (ty, val) in attrs_iter(msg) {
                 match ty {
@@ -226,6 +272,7 @@ impl Nl80211 {
                     NL80211_ATTR_MAC => iface.mac = read_mac(val).unwrap_or_default(),
                     NL80211_ATTR_WIPHY_FREQ => iface.freq = read_u32(val),
                     NL80211_ATTR_WIPHY_TX_POWER_LEVEL => iface.txpower_mbm = read_u32(val),
+                    NL80211_ATTR_SSID if !val.is_empty() => iface.ssid = Some(val.to_vec()),
                     _ => {}
                 }
             }
@@ -283,6 +330,67 @@ impl Nl80211 {
             &iftype.to_raw().to_ne_bytes(),
         );
         self.request(self.family, 0, NL80211_CMD_SET_INTERFACE, 0, &attrs)?;
+        Ok(())
+    }
+
+    /// Set transmit power in mBm (dBm x 100), or `None` for automatic.
+    /// Needs CAP_NET_ADMIN; the kernel caps it at the regulatory limit.
+    pub fn set_txpower(&mut self, ifindex: u32, mbm: Option<u32>) -> io::Result<()> {
+        let mut attrs = Vec::new();
+        put_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
+        match mbm {
+            Some(level) => {
+                put_attr(
+                    &mut attrs,
+                    NL80211_ATTR_WIPHY_TX_POWER_SETTING,
+                    &NL80211_TX_POWER_FIXED.to_ne_bytes(),
+                );
+                put_attr(
+                    &mut attrs,
+                    NL80211_ATTR_WIPHY_TX_POWER_LEVEL,
+                    &level.to_ne_bytes(),
+                );
+            }
+            None => put_attr(
+                &mut attrs,
+                NL80211_ATTR_WIPHY_TX_POWER_SETTING,
+                &NL80211_TX_POWER_AUTOMATIC.to_ne_bytes(),
+            ),
+        }
+        self.request(self.family, 0, NL80211_CMD_SET_WIPHY, 0, &attrs)?;
+        Ok(())
+    }
+
+    /// The global regulatory domain. Needs no privileges.
+    pub fn get_reg(&mut self) -> io::Result<RegDomain> {
+        let replies = self.request(self.family, 0, NL80211_CMD_GET_REG, 0, &[])?;
+        Ok(parse_reg(&replies))
+    }
+
+    /// Ask the kernel to use a country's rules ("00" = world). Needs CAP_NET_ADMIN.
+    pub fn set_reg(&mut self, alpha2: &str) -> io::Result<()> {
+        let mut code = alpha2.as_bytes().to_vec();
+        code.push(0);
+        let mut attrs = Vec::new();
+        put_attr(&mut attrs, NL80211_ATTR_REG_ALPHA2, &code);
+        self.request(self.family, 0, NL80211_CMD_REQ_SET_REG, 0, &attrs)?;
+        Ok(())
+    }
+
+    /// Join (or start) an open ad-hoc network. Interface must be in ad-hoc mode and up.
+    pub fn join_ibss(&mut self, ifindex: u32, ssid: &[u8], freq: u32) -> io::Result<()> {
+        let mut attrs = Vec::new();
+        put_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
+        put_attr(&mut attrs, NL80211_ATTR_SSID, ssid);
+        put_attr(&mut attrs, NL80211_ATTR_WIPHY_FREQ, &freq.to_ne_bytes());
+        self.request(self.family, 0, NL80211_CMD_JOIN_IBSS, 0, &attrs)?;
+        Ok(())
+    }
+
+    pub fn leave_ibss(&mut self, ifindex: u32) -> io::Result<()> {
+        let mut attrs = Vec::new();
+        put_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
+        self.request(self.family, 0, NL80211_CMD_LEAVE_IBSS, 0, &attrs)?;
         Ok(())
     }
 
@@ -427,6 +535,36 @@ impl Nl80211 {
     }
 }
 
+fn parse_reg(replies: &[Vec<u8>]) -> RegDomain {
+    let mut reg = RegDomain::default();
+    for msg in replies {
+        for (ty, val) in attrs_iter(msg) {
+            match ty {
+                NL80211_ATTR_REG_ALPHA2 => reg.alpha2 = read_cstr(val),
+                NL80211_ATTR_REG_RULES => {
+                    for (_, rule_attrs) in attrs_iter(val) {
+                        let mut rule = RegRule::default();
+                        for (rt, rv) in attrs_iter(rule_attrs) {
+                            let v = read_u32(rv).unwrap_or(0);
+                            match rt {
+                                NL80211_ATTR_REG_RULE_FLAGS => rule.flags = v,
+                                NL80211_ATTR_FREQ_RANGE_START => rule.start_khz = v,
+                                NL80211_ATTR_FREQ_RANGE_END => rule.end_khz = v,
+                                NL80211_ATTR_FREQ_RANGE_MAX_BW => rule.max_bw_khz = v,
+                                NL80211_ATTR_POWER_RULE_MAX_EIRP => rule.max_eirp_mbm = v,
+                                _ => {}
+                            }
+                        }
+                        reg.rules.push(rule);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    reg
+}
+
 fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
@@ -504,6 +642,40 @@ mod tests {
         }
         assert_eq!(IfType::Monitor.to_raw(), 6);
         assert_eq!(IfType::Station.to_raw(), 2);
+    }
+
+    #[test]
+    fn parses_regulatory_domain() {
+        let rule = |start: u32, end: u32, eirp: u32, flags: u32| {
+            let mut r = Vec::new();
+            put_attr(&mut r, NL80211_ATTR_REG_RULE_FLAGS, &flags.to_ne_bytes());
+            put_attr(&mut r, NL80211_ATTR_FREQ_RANGE_START, &start.to_ne_bytes());
+            put_attr(&mut r, NL80211_ATTR_FREQ_RANGE_END, &end.to_ne_bytes());
+            put_attr(
+                &mut r,
+                NL80211_ATTR_FREQ_RANGE_MAX_BW,
+                &40_000u32.to_ne_bytes(),
+            );
+            put_attr(
+                &mut r,
+                NL80211_ATTR_POWER_RULE_MAX_EIRP,
+                &eirp.to_ne_bytes(),
+            );
+            r
+        };
+        let mut rules = Vec::new();
+        put_attr(&mut rules, 0, &rule(2_402_000, 2_472_000, 2000, 0));
+        put_attr(&mut rules, 1, &rule(2_457_000, 2_482_000, 2000, RRF_NO_IR));
+        let mut msg = Vec::new();
+        put_attr(&mut msg, NL80211_ATTR_REG_ALPHA2, b"IN\0");
+        put_attr(&mut msg, NL80211_ATTR_REG_RULES, &rules);
+
+        let reg = parse_reg(&[msg]);
+        assert_eq!(reg.alpha2, "IN");
+        assert_eq!(reg.rules.len(), 2);
+        assert_eq!(reg.rules[0].start_khz, 2_402_000);
+        assert_eq!(reg.rules[0].max_eirp_mbm, 2000);
+        assert_eq!(reg.rules[1].flags & RRF_NO_IR, RRF_NO_IR);
     }
 
     #[test]

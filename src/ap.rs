@@ -135,12 +135,15 @@ pub fn signal_label(dbm: f32) -> &'static str {
     }
 }
 
+/// Channel number for a channel's centre frequency (MHz); anything that
+/// isn't exactly on a channel gives `None`.
 pub fn channel_from_freq(freq: u32) -> Option<u32> {
+    let on_grid = |base: u32| (freq - base).is_multiple_of(5).then(|| (freq - base) / 5);
     match freq {
         2484 => Some(14),
-        2412..=2472 => Some((freq - 2407) / 5),
-        5000..=5895 => Some((freq - 5000) / 5),
-        5955..=7115 => Some((freq - 5950) / 5),
+        2412..=2472 => on_grid(2407),
+        5000..=5895 => on_grid(5000),
+        5955..=7115 => on_grid(5950),
         _ => None,
     }
 }
@@ -351,6 +354,10 @@ mod tests {
         assert_eq!(channel_from_freq(5180), Some(36));
         assert_eq!(channel_from_freq(5745), Some(149));
         assert_eq!(channel_from_freq(5955), Some(1));
+        // Off-grid frequencies are not channels.
+        assert_eq!(channel_from_freq(2413), None);
+        assert_eq!(channel_from_freq(5181), None);
+        assert_eq!(channel_from_freq(2400), None);
     }
 
     #[test]

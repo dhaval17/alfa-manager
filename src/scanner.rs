@@ -9,9 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::ap::AccessPoint;
+use crate::card;
 use crate::device::{self, InterfaceInfo};
-use crate::mode;
-use crate::nl80211::{IfType, Nl80211};
+use crate::nl80211::{IfType, Nl80211, RegDomain};
+use crate::privileged::Action;
 
 /// How often the kernel's scan cache is re-read (cheap, no radio activity).
 const REFRESH: Duration = Duration::from_secs(1);
@@ -20,11 +21,9 @@ pub enum Command {
     SelectInterface(String),
     ScanNow,
     SetAutoScan(Option<Duration>),
-    /// Switch an interface to managed or monitor mode (may show a password prompt).
-    SetMode {
-        iface: String,
-        mode: IfType,
-    },
+    /// Change the card: mode, TX power, country, MAC, ad-hoc, rfkill.
+    /// May show a password prompt.
+    Card(Action),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +59,10 @@ pub struct Snapshot {
     pub refreshed: Option<Instant>,
     /// Outcome of the most recent scan request.
     pub scan: Option<Status>,
-    /// Outcome of the most recent mode switch.
-    pub mode: Option<Status>,
+    /// Outcome of the most recent card change (mode, TX power, MAC...).
+    pub card: Option<Status>,
+    /// Current regulatory domain (country rules).
+    pub reg: Option<RegDomain>,
     /// A problem reading data (shown instead of the table when set).
     pub error: Option<String>,
 }
@@ -97,8 +98,8 @@ pub fn spawn(
                 scan_requested: true, // scan once right away
                 last_scan: None,
                 scan: None,
-                pending_mode: None,
-                mode_status: None,
+                pending_action: None,
+                card_status: None,
                 modes_by_phy: HashMap::new(),
             }
             .run(cmd_rx, snap_tx, on_update)
@@ -117,8 +118,8 @@ struct Worker {
     scan_requested: bool,
     last_scan: Option<Instant>,
     scan: Option<Status>,
-    pending_mode: Option<(String, IfType)>,
-    mode_status: Option<Status>,
+    pending_action: Option<Action>,
+    card_status: Option<Status>,
     /// Supported interface modes per phy; hardware facts, so asked once.
     modes_by_phy: HashMap<u32, Vec<IfType>>,
 }
@@ -153,7 +154,7 @@ impl Worker {
             }
             Command::ScanNow => self.scan_requested = true,
             Command::SetAutoScan(interval) => self.auto_scan = interval,
-            Command::SetMode { iface, mode } => self.pending_mode = Some((iface, mode)),
+            Command::Card(action) => self.pending_action = Some(action),
         }
     }
 
@@ -169,19 +170,22 @@ impl Worker {
                 }
             }
         }
-        if let Some((name, mode)) = self.pending_mode.take() {
+        if let Some(action) = self.pending_action.take() {
             // Blocks until done (including any password prompt); the UI shows
-            // its own "switching" state meanwhile.
-            self.mode_status = Some(match mode::switch(&name, mode) {
+            // its own "applying" state meanwhile.
+            self.card_status = Some(match card::execute(&action) {
                 Ok(msg) => Status::new(Level::Info, msg),
                 Err(msg) => Status::new(Level::Error, msg),
             });
-            self.scan = None;
-            self.scan_requested = true; // fresh scan once back in managed mode
+            if matches!(action, Action::SetMode { .. }) {
+                self.scan = None;
+                self.scan_requested = true; // fresh scan once back in managed mode
+            }
         }
-        snap.mode = self.mode_status.clone();
+        snap.card = self.card_status.clone();
 
         let nl = self.nl.as_mut().expect("connected above");
+        snap.reg = nl.get_reg().ok();
         let interfaces = match nl.interfaces() {
             Ok(list) => list
                 .iter()
@@ -216,8 +220,8 @@ impl Worker {
             return snap;
         };
 
-        if iface.mode == IfType::Monitor {
-            // No scanning in monitor mode; old cache entries would only mislead.
+        if iface.mode != IfType::Station {
+            // Only managed mode scans here; old cache entries would only mislead.
             snap.refreshed = Some(Instant::now());
             return snap;
         }
@@ -246,10 +250,10 @@ impl Worker {
 }
 
 fn request_scan(nl: &mut Nl80211, iface: &InterfaceInfo) -> Status {
-    if iface.mode == IfType::Monitor {
+    if iface.mode != IfType::Station {
         return Status::new(
             Level::Warn,
-            "Interface is in monitor mode: switch it to managed mode to scan",
+            format!("{} isn't in managed mode, so it can't scan", iface.name),
         );
     }
     match nl.trigger_scan(iface.ifindex) {
