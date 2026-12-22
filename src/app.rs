@@ -25,6 +25,7 @@ use crate::nl80211::IfType;
 use crate::oui;
 use crate::privileged::{self, Action};
 use crate::scanner::{self, Command, Level, Snapshot};
+use crate::softap_ui::SoftApView;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey {
@@ -113,6 +114,10 @@ pub struct AlfaApp {
     card_form: CardForm,
     /// Live capture view and session (monitor mode).
     monitor: MonitorView,
+    /// Open lab network hosted in monitor mode.
+    softap: SoftApView,
+    /// What monitor mode is used for: capturing or the soft AP.
+    mon_activity: MonActivity,
     main_tab: MainTab,
     /// AP shown in the detail panel.
     selected: Option<[u8; 6]>,
@@ -126,6 +131,12 @@ pub struct AlfaApp {
     /// Changes apply without a password prompt (root or CAP_NET_ADMIN).
     direct: bool,
     shot: Option<Screenshot>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonActivity {
+    Capture,
+    SoftAp,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,6 +195,8 @@ impl AlfaApp {
             card_open: opts.card_open,
             card_form: CardForm::default(),
             monitor: MonitorView::default(),
+            softap: SoftApView::default(),
+            mon_activity: MonActivity::Capture,
             main_tab: if opts.tab_channels {
                 MainTab::Channels
             } else {
@@ -224,7 +237,7 @@ impl AlfaApp {
             let mut chosen = None;
             egui::ComboBox::from_id_salt("iface")
                 .selected_text(current)
-                .width(300.0)
+                .width(260.0)
                 .show_ui(ui, |ui| {
                     for iface in &self.snap.interfaces {
                         let selected = self.snap.selected.as_ref() == Some(&iface.name);
@@ -268,16 +281,20 @@ impl AlfaApp {
                 ui.separator();
                 self.mode_buttons(ui, iface);
             }
+        });
+
+        // Card details on the left, panel buttons on the right (the first
+        // row is full with the mode buttons).
+        ui.horizontal(|ui| {
+            if let Some(iface) = self.snap.selected_iface() {
+                ui.label(RichText::new(iface.details()).small().weak());
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.toggle_value(&mut self.card_open, "Card settings")
                     .on_hover_text("TX power, country, MAC address, ad-hoc network, radio status");
                 self.alerts_menu(ui);
             });
         });
-
-        if let Some(iface) = self.snap.selected_iface() {
-            ui.label(RichText::new(iface.details()).small().weak());
-        }
 
         ui.horizontal(|ui| {
             ui.add(
@@ -324,7 +341,8 @@ impl AlfaApp {
         ui.label("Mode");
         let busy = self.pending.is_some();
         for (mode, label, tip) in MODES {
-            let current = iface.mode == mode;
+            let current = iface.mode == mode
+                && (mode != IfType::Monitor || self.mon_activity == MonActivity::Capture);
             let supported = iface.supports(mode);
             let resp = ui
                 .add_enabled_ui(!busy && supported, |ui| ui.selectable_label(current, label))
@@ -339,11 +357,40 @@ impl AlfaApp {
                 ))
             };
             if resp.clicked() && !current {
+                if mode == IfType::Monitor {
+                    self.mon_activity = MonActivity::Capture;
+                }
+                if iface.mode != mode {
+                    self.request_action(
+                        iface,
+                        Action::SetMode {
+                            iface: iface.name.clone(),
+                            mode,
+                        },
+                    );
+                }
+            }
+        }
+        // The soft AP runs in monitor mode: one click switches and opens it.
+        let soft_on = iface.mode == IfType::Monitor && self.mon_activity == MonActivity::SoftAp;
+        let supported = iface.supports(IfType::Monitor);
+        let resp = ui
+            .add_enabled_ui(!busy && supported, |ui| {
+                ui.selectable_label(soft_on, "Soft AP")
+            })
+            .inner
+            .on_hover_text(
+                "Host an open Wi-Fi network from this card (lab use), with internet sharing \
+                 and a device monitor. Switches the card to monitor mode.",
+            );
+        if resp.clicked() && !soft_on {
+            self.mon_activity = MonActivity::SoftAp;
+            if iface.mode != IfType::Monitor {
                 self.request_action(
                     iface,
                     Action::SetMode {
                         iface: iface.name.clone(),
-                        mode,
+                        mode: IfType::Monitor,
                     },
                 );
             }
@@ -385,9 +432,10 @@ impl AlfaApp {
     }
 
     fn start_action(&mut self, action: Action) {
-        // Mode and MAC changes take the card down: end any capture first.
+        // Mode and MAC changes take the card down: end any capture / soft AP first.
         if matches!(action, Action::SetMode { .. } | Action::SetMac { .. }) {
             self.monitor.stop();
+            self.softap.stop();
         }
         self.pending = Some((action.describe(), Instant::now()));
         self.send(Command::Card(action));
@@ -531,8 +579,25 @@ impl AlfaApp {
             && iface.mode != IfType::Station
         {
             if iface.mode == IfType::Monitor {
-                let filter = self.filter.clone();
-                self.monitor.ui(ui, &iface, &filter);
+                match self.mon_activity {
+                    MonActivity::Capture if self.softap.is_running() => {
+                        ui.add_space(20.0);
+                        ui.label("The soft AP is using the card. Stop it (Soft AP, top bar) before capturing.");
+                    }
+                    MonActivity::Capture => {
+                        let filter = self.filter.clone();
+                        self.monitor.ui(ui, &iface, &filter);
+                    }
+                    MonActivity::SoftAp => {
+                        let mut nearby = self.history.all_ssids();
+                        nearby.extend(self.snap.aps.iter().filter_map(|a| a.ssid.clone()));
+                        let busy = self
+                            .monitor
+                            .is_running()
+                            .then_some("A capture is running: stop it first (Monitor, top bar)");
+                        self.softap.ui(ui, &iface, &nearby, busy);
+                    }
+                }
             } else {
                 mode_notice(ui, &iface);
             }
@@ -1112,6 +1177,14 @@ impl eframe::App for AlfaApp {
                 .is_none_or(|i| i.mode != IfType::Monitor)
         {
             self.monitor.stop();
+        }
+        if self.softap.is_running()
+            && self
+                .snap
+                .selected_iface()
+                .is_none_or(|i| i.mode != IfType::Monitor)
+        {
+            self.softap.stop();
         }
 
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));

@@ -152,6 +152,14 @@ impl History {
         self.entries.retain(|(name, _), _| name != iface);
     }
 
+    /// Every network name heard this session, on any card.
+    pub fn all_ssids(&self) -> std::collections::HashSet<String> {
+        self.entries
+            .values()
+            .filter_map(|e| e.ap.ssid.clone())
+            .collect()
+    }
+
     pub fn entry(&self, iface: &str, bssid: &[u8; 6]) -> Option<&Entry> {
         self.entries.get(&(iface.to_string(), *bssid))
     }

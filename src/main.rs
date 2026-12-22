@@ -6,6 +6,7 @@ mod analysis;
 mod analysis_ui;
 mod ap;
 mod ap_details;
+mod ap_engine;
 mod app;
 mod card;
 mod card_ui;
@@ -21,7 +22,11 @@ mod nl80211;
 mod oui;
 mod png;
 mod privileged;
+mod rawio;
 mod scanner;
+mod softap;
+mod softap_helper;
+mod softap_ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -134,6 +139,9 @@ fn main() -> ExitCode {
                     ExitCode::from(2)
                 }
             };
+        }
+        if helper_args.first().is_some_and(|c| c == "softap") {
+            return softap_helper::run(&helper_args[1..]);
         }
         return privileged::helper_main(helper_args);
     }

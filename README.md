@@ -4,7 +4,8 @@ A small Rust desktop app for the **Alfa AWUS036H** (Realtek RTL8187L, USB `0bda:
 It lists nearby Wi-Fi access points with their signal quality, analyses channels and networks
 (congestion chart, best channel, full AP details, vendors, evil-twin warnings, an AP finder and
 alerts), keeps a history of every AP heard during the session, switches the card between managed, monitor and ad-hoc mode, captures and
-analyses raw frames in monitor mode, and manages TX power, country (regulatory domain), MAC
+analyses raw frames in monitor mode, hosts an open **soft AP** with internet sharing and a device
+monitor, and manages TX power, country (regulatory domain), MAC
 address and radio state.
 
 ## What it shows
@@ -199,6 +200,73 @@ A deauth count that keeps climbing on one AP can mean someone is knocking device
 network. Only capture where you're allowed to; contents of protected networks stay encrypted, and
 the app only reads frame headers and network names.
 
+## Soft AP
+
+The AWUS036H's driver has no access-point mode, so the app builds one itself: **Soft AP** (in the
+Mode row) switches the card to monitor mode and the app acts as the access point, sending beacons,
+answering devices that want to join, and passing their traffic through a virtual network
+interface. It's an **open network for testing and labs**: unencrypted, a few Mb/s, and phones in
+power-saving mode may drop now and then.
+
+Set a name, a 2.4 GHz channel and whether to share internet, then **▶ Start soft AP** (it asks for
+your password: it needs root for the network interface, DHCP server and firewall).
+
+While it runs:
+
+- **Internet sharing ON / OFF**: one button. On, devices reach the internet through this laptop;
+  off, they stay connected but can only reach the laptop. Either way they **can't reach your home
+  network** (router, NAS, other devices: all private address ranges are blocked).
+- **Device monitor**, in four tabs:
+
+  | Tab | Shows |
+  |-----|-------|
+  | Connected | Devices on the network: name (DHCP hostname, or maker), MAC, IP, signal, download/upload, connected since |
+  | Attempting | Devices looking for this network by name, joining, or refused, in the last 10 minutes |
+  | Past | Devices that were connected and left, with why (left, timed out, disconnected by you) and totals |
+  | Blocked | Devices you blocked; they're refused whenever they try |
+
+  **Disconnect** (it may rejoin), **Block** and **Unblock** act only on devices of this soft AP.
+  Device history survives stopping and restarting the soft AP while the app is open.
+- **Activity**: a running log (joined, got an address, left, refused...).
+
+Good to know:
+
+- The soft AP always uses the card's **factory MAC** (`00:c0:ca:…`) as its BSSID, even if you
+  changed the card's MAC in Card settings. In monitor mode the driver reloads the factory address
+  into the chip, and the hardware only acknowledges frames sent to that address. With any other
+  BSSID, devices get no acknowledgements: Android limps along with thousands of retries, iPhones
+  give up after a few seconds.
+- **Troubleshooting:** tick *Save a capture of the handshakes and a log* before starting. Frames
+  to and from the soft AP (cut at 600 bytes), probe requests and what it sends are saved as
+  `~/alfa-captures/softap-<time>.pcap` (opens in Wireshark), with an event log next to it.
+- Under heavy downloads the card's transmit queue can fill up; the soft AP waits briefly for it
+  to drain rather than dropping frames, and only warns if transmitting stops altogether.
+
+Guardrails:
+
+- It won't use the name of any network heard nearby, and stops at once if another access point
+  starts broadcasting its name, so it can't be used to impersonate someone's Wi-Fi.
+- Disconnect/block frames only ever go to devices associated with this soft AP.
+
+What it changes on the system, all undone when you stop it, quit the app, or the helper exits for
+any reason:
+
+| Thing | Detail |
+|-------|--------|
+| `alfaap0` | A TAP interface, `10.84.42.1/24`: the devices' gateway |
+| `dnsmasq` | DHCP (`10.84.42.10`–`.200`) and DNS on `alfaap0` only |
+| Firewall | `iptables` rules tagged `alfa-softap`: DHCP + DNS to the laptop only; with sharing on, forwarding and NAT to the internet with private ranges dropped. Works alongside `ufw` |
+| IP forwarding | Turned on only while sharing; the previous value is saved and restored |
+
+If the helper is ever killed outright, the next start removes leftover `alfa-softap` rules and
+restores IP forwarding. To clean up by hand:
+
+```bash
+sudo iptables -S | grep alfa-softap; sudo iptables -t nat -S | grep alfa-softap
+```
+
+(replace `-A` with `-D` in each line printed and run it with `sudo iptables` / `sudo iptables -t nat`).
+
 ## Card settings
 
 The **Card settings** button (top right) opens a side panel for the selected card.
@@ -250,6 +318,11 @@ src/
   monitor.rs   capture session (helper process, pcap recording) and frame statistics
   monitor_helper.rs  the root capture helper: packet socket, channel hopping, injection test
   frames.rs    pcap stream, radiotap and 802.11 decoding, probe request builder
+  softap_ui.rs   Soft AP view: setup, internet switch, device monitor, activity log
+  softap.rs    soft AP session (pkexec helper) and the device tracker
+  softap_helper.rs  the root soft AP: TAP, dnsmasq, firewall/NAT, channel, cleanup
+  ap_engine.rs  the access-point protocol: beacons, auth/association, data bridging
+  rawio.rs     raw packet socket, polling and stdin commands for the helpers
   history.rs   in-memory session history: per-AP samples, best signal, first/last seen
   card.rs      runs card changes; NetworkManager hand-off around mode switches
   privileged.rs  the root-only actions: strict validation, in-process or via pkexec helper

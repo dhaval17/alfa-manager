@@ -29,7 +29,7 @@ pub struct Rfkill {
     pub hard: bool,
 }
 
-fn inet_socket() -> io::Result<OwnedFd> {
+pub(crate) fn inet_socket() -> io::Result<OwnedFd> {
     // SAFETY: plain syscall; the result is checked.
     let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if raw < 0 {
@@ -39,7 +39,7 @@ fn inet_socket() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-fn ifreq_for(ifname: &str) -> io::Result<libc::ifreq> {
+pub(crate) fn ifreq_for(ifname: &str) -> io::Result<libc::ifreq> {
     let name = ifname.as_bytes();
     if name.is_empty() || name.len() >= libc::IFNAMSIZ {
         return Err(io::Error::new(
@@ -55,7 +55,11 @@ fn ifreq_for(ifname: &str) -> io::Result<libc::ifreq> {
     Ok(ifr)
 }
 
-fn ioctl(sock: &OwnedFd, request: libc::c_ulong, ifr: &mut libc::ifreq) -> io::Result<()> {
+pub(crate) fn ioctl(
+    sock: &OwnedFd,
+    request: libc::c_ulong,
+    ifr: &mut libc::ifreq,
+) -> io::Result<()> {
     // SAFETY: ifr is a valid ifreq with a NUL-terminated name; the request
     // types used here only read or write within the ifreq (or ifru_data).
     if unsafe { libc::ioctl(sock.as_raw_fd(), request, ifr as *mut libc::ifreq) } < 0 {
@@ -103,6 +107,37 @@ pub fn set_mac(ifname: &str, mac: [u8; 6]) -> io::Result<()> {
     }
     ifr.ifr_ifru.ifru_hwaddr = addr;
     ioctl(&sock, libc::SIOCSIFHWADDR, &mut ifr)
+}
+
+/// Give an interface an IPv4 address and netmask (SIOCSIFADDR / SIOCSIFNETMASK).
+pub fn set_ipv4(ifname: &str, addr: [u8; 4], mask: [u8; 4]) -> io::Result<()> {
+    let sock = inet_socket()?;
+    for (request, ip) in [(libc::SIOCSIFADDR, addr), (libc::SIOCSIFNETMASK, mask)] {
+        let mut ifr = ifreq_for(ifname)?;
+        // SAFETY: sockaddr_in is plain data; all-zero is a valid value.
+        let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sin.sin_family = libc::AF_INET as libc::sa_family_t;
+        sin.sin_addr.s_addr = u32::from_ne_bytes(ip); // bytes already in network order
+        // SAFETY: sockaddr_in fits in the union's sockaddr member (both 16 bytes).
+        ifr.ifr_ifru.ifru_addr =
+            unsafe { std::mem::transmute::<libc::sockaddr_in, libc::sockaddr>(sin) };
+        ioctl(&sock, request, &mut ifr)?;
+    }
+    Ok(())
+}
+
+/// The interface's current MAC address.
+pub fn hw_addr(ifname: &str) -> io::Result<[u8; 6]> {
+    let sock = inet_socket()?;
+    let mut ifr = ifreq_for(ifname)?;
+    ioctl(&sock, libc::SIOCGIFHWADDR, &mut ifr)?;
+    // SAFETY: SIOCGIFHWADDR filled in the hwaddr member of the union.
+    let data = unsafe { ifr.ifr_ifru.ifru_hwaddr.sa_data };
+    let mut mac = [0u8; 6];
+    for (dst, src) in mac.iter_mut().zip(data) {
+        *dst = src as u8;
+    }
+    Ok(mac)
 }
 
 /// Driver name/version, firmware and bus via ETHTOOL_GDRVINFO.
