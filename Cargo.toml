@@ -4,8 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
 eframe = "0.38.1"
 egui_extras = "0.38.1"
+hkdf = "0.12"
 libc = "0.2.192"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.10"

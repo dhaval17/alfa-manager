@@ -162,6 +162,9 @@ cargo build --release
     --select <BSSID>     open the details of this access point at start
     --screenshot <FILE>  open the window, save a PNG once results are in, then exit
     --screenshot-delay <SECS>  how long to run before that screenshot (default 4)
+    --demo <devices|websites|setup|capture>  show a pretend Alfa with made-up data: the soft AP
+                         (devices or Websites tab), its setup, or the capture screen. Changes
+                         nothing and saves nothing; handy for screenshots and trying the layout
 ```
 
 `--list --json` prints one JSON document: the interface (`name`, `driver`, `mac`, `mode`,
@@ -172,12 +175,18 @@ Export menu's JSON, strongest first) and `warnings` (possible evil twins), e.g.
 ./target/release/alfa-manager --list --json | jq -r '.networks[] | "\(.signal_dbm) \(.ssid)"'
 ```
 
-## Settings and privacy
+## Look and settings
+
+The interface uses the system's **Noto Sans** (or DejaVu Sans) when installed, with high-contrast
+text and one colour scheme for status: green = good / on, amber = needs attention, red = bad or
+destructive, blue = information. **Appearance** in the **⚙ App** menu follows the system's light
+or dark setting, or stays dark or light.
 
 The app remembers its settings between runs in `~/.config/alfa-manager/settings.json` (or under
 `$XDG_CONFIG_HOME`): window size, the card you picked, the open tab, sort orders, history
 options, auto-scan and its interval, the Card settings panel, the Stats range, alert settings
-and watched networks, and the soft AP setup (name, channel, internet sharing, approval). It's
+and watched networks, the soft AP setup (name, channel, internet sharing, approval, website
+log), privacy mode and appearance. It's
 saved a couple of seconds after a change and when you close the window. Command-line options
 override it for that run; `--screenshot` runs read it but never change it. Delete the file to go
 back to the defaults (a damaged file is set aside and reported, not overwritten).
@@ -246,8 +255,9 @@ Switching to **Managed** does the reverse and hands the card back to NetworkMana
   the normal desktop password prompt. Cancelling it leaves the card as it was.
 - If the card is connected to a network, the app asks before switching, since switching
   disconnects it (pick the wrong card and you lose your internet connection).
-- Outside managed mode the AP table is replaced by a notice, *Scan now* is disabled and the
-  session history is **paused** (APs aren't marked gone just because the card stopped scanning).
+- Outside managed mode the AP table is replaced by a notice, the scan and filter bar is hidden,
+  and the session history is **paused** (APs aren't marked gone just because the card stopped
+  scanning) and its pane is hidden to give the monitor or soft AP view the room.
 - In monitor mode the main area becomes the **monitor view** (next section). You can also
   capture with your usual tools on the same interface, e.g. Wireshark, `tcpdump -i <if>` or
   `airodump-ng <if>`.
@@ -319,7 +329,10 @@ While it runs:
 - **Internet sharing ON / OFF**: one button. On, devices reach the internet through this laptop;
   off, they stay connected but can only reach the laptop. Either way they **can't reach your home
   network** (router, NAS, other devices: all private address ranges are blocked).
-- **Device monitor**, in four tabs:
+- **Website log ON / OFF**: whether the Websites tab (below) records anything. On by default
+  (a setup option, remembered); turning it off stops recording, and the list so far stays until
+  you clear it.
+- **Device monitor**, in five tabs:
 
   | Tab | Shows |
   |-----|-------|
@@ -327,10 +340,57 @@ While it runs:
   | Attempting | Devices looking for this network by name, joining, or refused, in the last 10 minutes |
   | Past | Devices that were connected and left, with why (left, timed out, disconnected by you) and totals |
   | Blocked | Devices you blocked; they're refused whenever they try |
+  | Websites | The sites each device visited, by name (see *Website log* below) |
 
   **Disconnect** (it may rejoin), **Block** and **Unblock** act only on devices of this soft AP.
+  **Websites** opens the Websites tab for that device.
   Device history survives stopping and restarting the soft AP while the app is open.
 - **Activity**: a running log (joined, got an address, left, refused...).
+
+### Website log
+
+The **Websites** tab lists, per device, the **names** of the sites it visits, the way a home
+router's traffic log or a DNS filter would:
+
+| Column | Shows |
+|--------|-------|
+| Site | The site (`youtube.com`), or with *Group by site* off each server name (`rr3.sn-….googlevideo.com`). Hover a grouped row for the names in it |
+| Service | A friendly name for well-known services whose names don't say whose they are, e.g. `googlevideo.com` → YouTube video, `fbcdn.net` → Facebook/Instagram media |
+| Seen as | **DNS**: the device looked the name up · **HTTPS** / **QUIC**: it opened a secure connection with that name · **HTTP**: an unencrypted request |
+| Requests | Lookups plus connections opened |
+| Down / Up | Data exchanged with that site, matched by connection |
+| First / Last | When; a green dot means active in the last 15 seconds |
+
+Filter by device (or use a device's **Websites** button) and by name or service, sort by any
+column, **Export CSV** to `~/alfa-exports/`, or **Clear**.
+
+How it works: the soft AP's helper already passes every packet between the devices and the
+laptop, so it reads the names that travel in the clear: DNS questions and answers, the server
+name a device sends when it opens a TLS connection (over TCP, reassembled when it spans several
+packets) or a QUIC connection (its first packets are encrypted with keys anyone can derive from
+the packet, by design; the app decrypts just those, RFC 9001), and the `Host` of plain HTTP
+requests. Data is then counted per connection.
+
+What it can't see, by design:
+
+- **Pages, searches, messages, anything inside HTTPS**: only the site name is visible. For plain
+  HTTP it also keeps only the name, never the path.
+- **Names hidden from the network**: Private DNS / DNS-over-HTTPS set to a specific provider,
+  VPNs, and iCloud Private Relay hide the names (traffic then shows up under the relay or VPN).
+  With Encrypted Client Hello, the secure connection shows the provider's public name, but the
+  DNS lookup still shows the real one.
+- IPv6 traffic: the soft AP hands out IPv4 addresses only.
+
+Privacy: the log is kept **in memory only**, for as long as the app is open (it survives stopping
+and restarting the soft AP), and is written to disk only when you click *Export CSV* (or turn on
+*Troubleshooting*, whose log has every line the helper sends). Only watch devices you own or have
+permission to monitor. Privacy mode hides device names and MACs here but not the site names.
+
+The inspector runs inside the root helper on packets from untrusted devices, so it is written
+defensively: every read is bounds-checked, its tables are capped (connections, names,
+handshakes in progress), it's tested against truncated and randomly corrupted packets and
+against real `curl` and Chrome handshakes (`src/testdata/`), and if it ever failed it turns
+itself off and says so instead of taking the network down.
 
 Good to know:
 
@@ -413,6 +473,8 @@ The AWUS036H is 2.4 GHz-only, 802.11b/g. The in-kernel `rtl8187` driver supports
 ```text
 src/
   main.rs      CLI flags, window setup, --list output (text or JSON)
+  theme.rs     look and feel: fonts, sizes, spacing, colours (dark and light), shared widgets
+               (switch, tags, cards)
   app.rs       egui UI: toolbar, AP table, session history pane, status bar, App menu,
                remembered settings
   settings.rs  settings file: load (tolerant of old or damaged files), atomic save
@@ -433,6 +495,11 @@ src/
   monitor_helper.rs  the root capture helper: packet socket, channel hopping, injection test
   frames.rs    pcap stream, radiotap and 802.11 decoding, probe request builder
   softap_ui.rs   Soft AP view: setup, internet switch, device monitor, activity log
+  sites_ui.rs  Websites tab: per-device site list, grouping, filters, CSV export
+  sites.rs     website log inspector (in the helper): DNS, TLS/QUIC server names, HTTP Host,
+               data per site; bounded tables
+  quic.rs      QUIC Initial decryption (RFC 9001 / 9369) to read the ClientHello
+  domains.rs   group names by site (system Public Suffix List), well-known service names
   softap.rs    soft AP session (pkexec helper) and the device tracker
   softap_helper.rs  the root soft AP: TAP, dnsmasq, firewall/NAT, channel, cleanup
   ap_engine.rs  the access-point protocol: beacons, auth/association, data bridging

@@ -32,6 +32,7 @@ use crate::rawio::{
     PACKET_OUTGOING, packet_socket, poll_ready, read_lines, recv_frame, send_frame,
     set_nonblocking, status,
 };
+use crate::sites::{self, Dir, Inspector};
 
 pub const TAP: &str = "alfaap0";
 pub const GATEWAY: [u8; 4] = [10, 84, 42, 1];
@@ -71,6 +72,8 @@ pub enum Cmd {
     Approve(Mac),
     /// Turn a waiting device away.
     Deny(Mac),
+    /// Log the websites devices visit (names only), or stop and forget.
+    Sites(bool),
     Quit,
 }
 
@@ -84,6 +87,7 @@ impl Cmd {
             Self::Approval(on) => format!("approval {}\n", if *on { "on" } else { "off" }),
             Self::Approve(m) => format!("approve {}\n", format_mac(m)),
             Self::Deny(m) => format!("deny {}\n", format_mac(m)),
+            Self::Sites(on) => format!("sites {}\n", if *on { "on" } else { "off" }),
             Self::Quit => "quit\n".into(),
         }
     }
@@ -101,6 +105,8 @@ impl Cmd {
             ["approval", "off"] => Ok(Self::Approval(false)),
             ["approve", m] => Ok(Self::Approve(mac(m)?)),
             ["deny", m] => Ok(Self::Deny(mac(m)?)),
+            ["sites", "on"] => Ok(Self::Sites(true)),
+            ["sites", "off"] => Ok(Self::Sites(false)),
             ["quit"] => Ok(Self::Quit),
             _ => Err(format!("unknown command `{line}`")),
         }
@@ -321,6 +327,8 @@ fn session(
     status!("approval {}", if approval { "on" } else { "off" });
 
     let mut trace = Trace::new(bssid);
+    // Website log: off until the app asks for it.
+    let mut inspector: Option<Inspector> = None;
     let mut line_buf = Vec::new();
     let mut pkt = vec![0u8; 4096];
     let mut eth = vec![0u8; 4096];
@@ -368,7 +376,12 @@ fn session(
                 if n <= 0 {
                     break;
                 }
-                outs.extend(engine.on_host(&eth[..n as usize]));
+                let frame = &eth[..n as usize];
+                let sent = engine.on_host(frame);
+                if !sent.is_empty() && !frame.first().is_some_and(|b| b & 1 != 0) {
+                    inspect(&mut inspector, frame, Dir::ToDevice);
+                }
+                outs.extend(sent);
             }
         }
         if ready[2] {
@@ -404,6 +417,14 @@ fn session(
                     }
                     Ok(Cmd::Approve(m)) => outs.extend(engine.approve(m)),
                     Ok(Cmd::Deny(m)) => outs.extend(engine.deny(m)),
+                    Ok(Cmd::Sites(on)) => {
+                        if !on {
+                            inspector = None; // forget everything
+                        } else if inspector.is_none() {
+                            inspector = Some(Inspector::new(GATEWAY.into()));
+                        }
+                        status!("sites {}", if on { "on" } else { "off" });
+                    }
                     Err(e) => status!("warn {e}"),
                 }
             }
@@ -433,6 +454,11 @@ fn session(
                     st.tx_bytes
                 );
             }
+            if let Some(i) = inspector.as_mut() {
+                for r in i.take_reports(now) {
+                    status!("{}", site_line(&r));
+                }
+            }
         }
 
         for out in outs {
@@ -447,6 +473,7 @@ fn session(
                     }
                 }
                 Out::Host(e) => {
+                    inspect(&mut inspector, &e, Dir::FromDevice);
                     // SAFETY: e is a valid buffer of e.len() bytes.
                     unsafe { libc::write(tap.as_raw_fd(), e.as_ptr().cast(), e.len()) };
                 }
@@ -454,11 +481,46 @@ fn session(
                     status!("{}", event_line(&ev));
                     return Ok(());
                 }
-                Out::Event(ev) => status!("{}", event_line(&ev)),
+                Out::Event(ev) => {
+                    if let (Event::Left { mac, .. }, Some(i)) = (&ev, inspector.as_mut()) {
+                        i.forget(mac);
+                    }
+                    status!("{}", event_line(&ev))
+                }
             }
         }
         trace.flush();
     }
+}
+
+/// Feed a frame to the website log. A bug in it must not take the network
+/// down: on a panic the log switches itself off and says so.
+fn inspect(inspector: &mut Option<Inspector>, eth: &[u8], dir: Dir) {
+    let Some(i) = inspector.as_mut() else { return };
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        i.on_frame(eth, dir, Instant::now());
+    }));
+    if ok.is_err() {
+        *inspector = None;
+        status!("sites off");
+        status!(
+            "warn The website log hit an internal error and turned itself off; the network keeps running"
+        );
+    }
+}
+
+/// `site <mac> <via> <requests> <up> <down> <name>` (the name is checked:
+/// no spaces, so it can come last).
+pub fn site_line(r: &sites::Report) -> String {
+    format!(
+        "site {} {} {} {} {} {}",
+        format_mac(&r.mac),
+        sites::via_letters(r.tally.via),
+        r.tally.requests,
+        r.tally.up,
+        r.tally.down,
+        r.domain
+    )
 }
 
 /// Send one frame; when the transmit queue is full (heavy downloads), wait
@@ -848,6 +910,8 @@ mod tests {
             Cmd::Approval(false),
             Cmd::Approve(m),
             Cmd::Deny(m),
+            Cmd::Sites(true),
+            Cmd::Sites(false),
             Cmd::Quit,
         ] {
             assert_eq!(Cmd::parse(c.to_line().trim()), Ok(c.clone()));
@@ -860,6 +924,7 @@ mod tests {
             "approve",
             "approval maybe",
             "deny 1",
+            "sites maybe",
             "rm -rf /",
             "",
         ] {

@@ -117,6 +117,36 @@ impl InterfaceInfo {
             .join(", ")
     }
 
+    /// A pretend Alfa AWUS036H in monitor mode, for `--demo`.
+    pub fn demo() -> Self {
+        InterfaceInfo {
+            name: "wlan1".into(),
+            ifindex: 0,
+            phy: 9,
+            mac: [0x00, 0xc0, 0xca, 0x00, 0x00, 0x01],
+            mode: IfType::Monitor,
+            freq: Some(2437),
+            txpower_dbm: Some(20.0),
+            driver: Some("rtl8187".into()),
+            usb_id: Some(RTL8187_USB_ID),
+            product: Some("RTL8187_Wireless".into()),
+            operstate: "unknown".into(),
+            admin_up: true,
+            supported_modes: vec![IfType::Station, IfType::AdHoc, IfType::Monitor],
+            channels: (1..=13)
+                .map(|c| crate::nl80211::ChannelInfo {
+                    freq: 2407 + 5 * c,
+                    disabled: false,
+                    no_ir: false,
+                })
+                .collect(),
+            perm_mac: Some([0x00, 0xc0, 0xca, 0x00, 0x00, 0x01]),
+            rfkill: None,
+            driver_info: None,
+            ssid: None,
+        }
+    }
+
     pub fn is_rtl8187(&self) -> bool {
         self.driver.as_deref() == Some("rtl8187") || self.usb_id == Some(RTL8187_USB_ID)
     }

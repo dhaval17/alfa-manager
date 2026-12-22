@@ -12,6 +12,7 @@ mod card;
 mod card_ui;
 mod details_ui;
 mod device;
+mod domains;
 mod export;
 mod frames;
 mod history;
@@ -25,15 +26,19 @@ mod oui;
 mod png;
 mod privacy;
 mod privileged;
+mod quic;
 mod rawio;
 mod scanner;
 mod settings;
 mod setup;
+mod sites;
+mod sites_ui;
 mod softap;
 mod softap_helper;
 mod softap_ui;
 mod stats;
 mod stats_ui;
+mod theme;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -58,6 +63,9 @@ OPTIONS:
         --history <session|all-time>
                             Show this session's history or every network remembered
         --select <BSSID>    Open the details of this access point at start
+        --demo <devices|websites|setup|capture>  Show a pretend Alfa: the soft AP
+                            with made-up devices and websites, its setup, or the
+                            capture screen (changes nothing)
         --screenshot <FILE> Open the window, save a PNG of it once results are in, then exit
         --screenshot-delay <SECS>
                             How long to run before taking that screenshot (default 4)
@@ -75,6 +83,7 @@ struct Args {
     tab: Option<String>,
     history_all: bool,
     select: Option<[u8; 6]>,
+    demo: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -89,6 +98,7 @@ fn parse_args() -> Result<Args, String> {
         tab: None,
         history_all: false,
         select: None,
+        demo: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -116,6 +126,12 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err("--history needs `session` or `all-time`".into()),
                 }
             }
+            "--demo" => match it.next().as_deref() {
+                Some(v @ ("devices" | "websites" | "setup" | "capture")) => {
+                    args.demo = Some(v.to_string())
+                }
+                _ => return Err("--demo needs `devices`, `websites`, `setup` or `capture`".into()),
+            },
             "--select" => {
                 let mac = it.next().ok_or("--select needs a BSSID")?;
                 args.select =
@@ -200,11 +216,15 @@ fn main() -> ExitCode {
         tab: args.tab.clone(),
         history_all: args.history_all,
         select: args.select,
+        demo: args.demo,
     };
     let result = eframe::run_native(
         "Alfa Manager",
         options,
-        Box::new(|cc| Ok(Box::new(app::AlfaApp::new(cc, opts)))),
+        Box::new(|cc| {
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(app::AlfaApp::new(cc, opts)))
+        }),
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,

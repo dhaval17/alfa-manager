@@ -2,10 +2,10 @@
 //! sharing on and off, and watch devices (connected, attempting, past,
 //! blocked) with disconnect / block controls.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
-use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Ui};
+use eframe::egui::{self, Align, Layout, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 
 use crate::ap::channel_from_freq;
@@ -14,11 +14,10 @@ use crate::frames;
 use crate::history;
 use crate::oui;
 use crate::privacy;
-use crate::softap::{DevState, Device, SoftAp, State, Tracker};
+use crate::sites_ui::{self, WebView};
+use crate::softap::{DevState, Device, Site, SoftAp, StartOptions, State, Tracker};
 use crate::softap_helper::Cmd;
-
-const GREEN: Color32 = Color32::from_rgb(0x3c, 0xb3, 0x71);
-const ORANGE: Color32 = Color32::from_rgb(0xe8, 0x9a, 0x2c);
+use crate::theme::{self, GREEN, ORANGE, RED};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -26,6 +25,7 @@ enum Tab {
     Attempting,
     Past,
     Blocked,
+    Websites,
 }
 
 /// Soft AP setup, as remembered between runs.
@@ -36,6 +36,8 @@ pub struct SoftApPrefs {
     pub freq: u32,
     pub share: bool,
     pub approval: bool,
+    /// Log the websites devices visit.
+    pub sites: bool,
 }
 
 impl Default for SoftApPrefs {
@@ -54,6 +56,8 @@ pub struct SoftApView {
     debug: bool,
     /// Ask before letting each device use the network.
     approval: bool,
+    /// Log the websites devices visit.
+    sites: bool,
     tab: Tab,
     /// Device history kept across runs (this app session).
     saved: Tracker,
@@ -61,6 +65,8 @@ pub struct SoftApView {
     internet_wanted: Option<bool>,
     /// Approval setting the user asked for, until the helper confirms it.
     approval_wanted: Option<bool>,
+    sites_wanted: Option<bool>,
+    web: WebView,
     note: Option<(String, bool)>,
 }
 
@@ -74,10 +80,13 @@ impl Default for SoftApView {
             share: true,
             debug: false,
             approval: true,
+            sites: true,
             tab: Tab::Connected,
             saved: Tracker::default(),
             internet_wanted: None,
             approval_wanted: None,
+            sites_wanted: None,
+            web: WebView::default(),
             note: None,
         }
     }
@@ -99,10 +108,29 @@ struct View {
     blocked: Vec<Device>,
     blocked_set: HashSet<frames::Mac>,
     log: Vec<(SystemTime, String)>,
+    sites_on: Option<bool>,
+    site_count: usize,
+    /// Filled only while the Websites tab is open.
+    sites: Vec<Site>,
+    hosts: HashMap<frames::Mac, Option<String>>,
     debug_files: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 impl SoftApView {
+    /// Show a pretend running soft AP with made-up devices (`--demo`).
+    pub fn demo(&mut self, iface: &str, what: &str) {
+        self.for_iface = Some(iface.to_string());
+        if what == "setup" {
+            // Not running: the setup form, with "earlier runs" underneath.
+            self.saved = crate::softap::demo_tracker();
+            return;
+        }
+        self.ap = Some(SoftAp::fake(crate::softap::demo_tracker()));
+        if what == "websites" {
+            self.tab = Tab::Websites;
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.ap.as_ref().is_some_and(SoftAp::is_live)
     }
@@ -113,6 +141,7 @@ impl SoftApView {
             freq: self.freq,
             share: self.share,
             approval: self.approval,
+            sites: self.sites,
         }
     }
 
@@ -121,6 +150,7 @@ impl SoftApView {
         self.freq = p.freq;
         self.share = p.share;
         self.approval = p.approval;
+        self.sites = p.sites;
     }
 
     /// Stop broadcasting (the helper undoes its changes and exits).
@@ -131,6 +161,7 @@ impl SoftApView {
         }
         self.internet_wanted = None;
         self.approval_wanted = None;
+        self.sites_wanted = None;
     }
 
     pub fn ui(
@@ -151,7 +182,7 @@ impl SoftApView {
             return;
         };
         ui.ctx().request_repaint_after(Duration::from_millis(500));
-        let v = snapshot(ap);
+        let v = snapshot(ap, self.tab == Tab::Websites);
         match &v.state {
             State::Starting => {
                 ui.heading(format!("Soft AP on {}", privacy::scrub(&iface.name)));
@@ -182,19 +213,20 @@ impl SoftApView {
         ui.heading(format!("Soft AP on {}", privacy::scrub(&iface.name)));
         ui.label("Host an open Wi-Fi network from the Alfa card, for testing and labs.");
         ui.add_space(6.0);
-        egui::Frame::new()
-            .stroke(Stroke::new(1.0, ORANGE))
-            .corner_radius(4.0)
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                ui.label(RichText::new("Open network").strong().color(ORANGE));
-                ui.label(
-                    "Anyone nearby can join, and traffic over the air isn't encrypted. Devices get \
+        theme::callout(ui, ORANGE, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Open network")
+                    .family(theme::bold())
+                    .color(ORANGE),
+            );
+            ui.label(
+                "Anyone nearby can join, and traffic over the air isn't encrypted. Devices get \
                      internet through this laptop while sharing is on, but can't reach your home \
                      network (router, NAS, other devices). The card supports only an unencrypted \
                      soft AP: expect a few Mb/s and the odd dropout.",
-                );
-            });
+            );
+        });
         ui.add_space(8.0);
 
         let channels: Vec<u32> = {
@@ -265,6 +297,16 @@ impl SoftApView {
                      Approve. Each approval lasts until that device disconnects.",
                 );
                 ui.end_row();
+                ui.label("Websites");
+                ui.checkbox(
+                    &mut self.sites,
+                    "Log the names of websites devices visit (kept until you quit)",
+                )
+                .on_hover_text(
+                    "Site names from lookups and connection set-ups, and data per site: see the \
+                     Websites tab. Not page contents. Only for devices you own or may monitor.",
+                );
+                ui.end_row();
             ui.label("Troubleshooting");
             ui.checkbox(&mut self.debug, "Save a capture of the handshakes and a log to ~/alfa-captures")
                 .on_hover_text(
@@ -280,7 +322,9 @@ impl SoftApView {
         let start = ui
             .add_enabled(
                 problem.is_none() && busy.is_none(),
-                egui::Button::new(RichText::new("▶ Start soft AP").strong()),
+                egui::Button::new(RichText::new("▶  Start soft AP").color(egui::Color32::WHITE))
+                    .fill(GREEN)
+                    .min_size(egui::vec2(150.0, 32.0)),
             )
             .on_hover_text(
                 "Asks for your password: it creates a network interface and firewall rules",
@@ -291,15 +335,19 @@ impl SoftApView {
                 &iface.name,
                 &name,
                 self.freq,
-                self.share,
-                self.approval,
+                StartOptions {
+                    internet: self.share,
+                    approval: self.approval,
+                    sites: self.sites,
+                    debug: self.debug,
+                },
                 std::mem::take(&mut self.saved),
-                self.debug,
             ) {
                 Ok(ap) => {
                     self.ap = Some(ap);
                     self.internet_wanted = Some(self.share);
                     self.approval_wanted = Some(self.approval);
+                    self.sites_wanted = Some(self.sites);
                     self.note = None;
                 }
                 Err(e) => self.note = Some((format!("Could not start: {e}"), true)),
@@ -317,7 +365,7 @@ impl SoftApView {
         let past = self.saved.past();
         if !past.is_empty() {
             ui.add_space(10.0);
-            ui.label(RichText::new(format!("Devices from earlier runs ({})", past.len())).strong());
+            theme::heading(ui, format!("Devices from earlier runs ({})", past.len()));
             device_table(
                 ui,
                 "softap_saved",
@@ -328,6 +376,32 @@ impl SoftApView {
                 false,
             );
         }
+        if !self.saved.sites.is_empty() {
+            ui.add_space(10.0);
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "Websites from earlier runs ({} names)",
+                    self.saved.sites.len()
+                ))
+                .strong(),
+            )
+            .id_salt("softap_saved_sites")
+            .show(ui, |ui| {
+                let sites: Vec<Site> = self.saved.sites.values().cloned().collect();
+                let hosts = hosts_of(&self.saved);
+                if sites_ui::show(
+                    ui,
+                    &mut self.web,
+                    "softap_saved_sites",
+                    &sites,
+                    &hosts,
+                    None,
+                ) == Some(sites_ui::Action::Clear)
+                {
+                    self.saved.sites.clear();
+                }
+            });
+        }
     }
 
     fn running(&mut self, ui: &mut Ui, v: &View) {
@@ -335,78 +409,107 @@ impl SoftApView {
         let mut cmds: Vec<Cmd> = Vec::new();
         let mut stop = false;
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("●").color(GREEN).size(18.0));
-            ui.heading(format!("Broadcasting \"{}\"", privacy::ssid(&ap.ssid)));
-            ui.separator();
-            if ui.button("■ Stop").clicked() {
-                stop = true;
-            }
-        });
         let secs = v.up.as_secs();
-        ui.label(
-            RichText::new(format!(
-                "Channel {}  ·  gateway {}  ·  BSSID {}  ·  up {}:{:02}",
-                channel_from_freq(ap.freq).unwrap_or(0),
-                v.gateway.as_deref().unwrap_or("?"),
-                v.bssid.map(|b| privacy::mac(&b)).unwrap_or_default(),
-                secs / 60,
-                secs % 60
-            ))
-            .weak(),
-        );
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let confirmed = v.internet.unwrap_or(false);
-            let (label, color) = if confirmed {
-                ("Internet sharing: ON", GREEN)
-            } else {
-                ("Internet sharing: OFF", ui.visuals().weak_text_color())
-            };
-            let pending = self.internet_wanted.is_some_and(|w| Some(w) != v.internet);
-            let btn = ui
-                .add_enabled(
-                    !pending,
-                    egui::Button::new(RichText::new(label).strong().color(color)),
-                )
-                .on_hover_text(
-                    "On: devices can reach the internet through this laptop (never your home \
-                     network). Off: they stay connected but can only reach this laptop.",
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").color(GREEN).size(18.0));
+                ui.label(
+                    RichText::new(format!("Broadcasting \"{}\"", privacy::ssid(&ap.ssid)))
+                        .family(theme::bold())
+                        .size(18.0),
                 );
-            if btn.clicked() {
-                self.internet_wanted = Some(!confirmed);
-                cmds.push(Cmd::Internet(!confirmed));
-            }
-            if pending {
-                ui.spinner();
-                ui.label(RichText::new("applying...").weak());
-            }
-
-            ui.separator();
-            let asking = v.approval.unwrap_or(false);
-            let (label, color) = if asking {
-                ("Approval: ON", GREEN)
-            } else {
-                ("Approval: OFF", ui.visuals().weak_text_color())
-            };
-            let waiting = self.approval_wanted.is_some_and(|w| Some(w) != v.approval);
-            let btn = ui
-                .add_enabled(
-                    !waiting,
-                    egui::Button::new(RichText::new(label).strong().color(color)),
-                )
-                .on_hover_text(
-                    "On: every device waits for your approval before it can use the network. \
-                     Off: anyone can join (and anyone waiting is let in).",
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("■  Stop").color(egui::Color32::WHITE))
+                                .fill(RED),
+                        )
+                        .on_hover_text("Stop broadcasting; every device is disconnected")
+                        .clicked()
+                    {
+                        stop = true;
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                theme::fact(
+                    ui,
+                    "Channel",
+                    channel_from_freq(ap.freq).map_or("?".into(), |c| c.to_string()),
                 );
-            if btn.clicked() {
-                self.approval_wanted = Some(!asking);
-                cmds.push(Cmd::Approval(!asking));
-            }
-            if waiting {
-                ui.spinner();
-            }
+                theme::fact(
+                    ui,
+                    "Gateway",
+                    v.gateway.clone().unwrap_or_else(|| "?".into()),
+                );
+                theme::fact(
+                    ui,
+                    "BSSID",
+                    v.bssid.map(|b| privacy::mac(&b)).unwrap_or_default(),
+                );
+                theme::fact(ui, "Up", format!("{}:{:02}", secs / 60, secs % 60));
+                theme::fact(ui, "Devices", v.connected.len().to_string());
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                // Each switch shows what the helper confirmed; while a change
+                // is being applied it's greyed out with a spinner.
+                let on = v.internet.unwrap_or(false);
+                let busy = self.internet_wanted.is_some_and(|w| Some(w) != v.internet);
+                let r = ui
+                    .add_enabled_ui(!busy, |ui| theme::switch(ui, on, "Internet sharing"))
+                    .inner
+                    .on_hover_text(
+                        "On: devices can reach the internet through this laptop (never your \
+                         home network). Off: they stay connected but can only reach this laptop.",
+                    );
+                if r.clicked() {
+                    self.internet_wanted = Some(!on);
+                    cmds.push(Cmd::Internet(!on));
+                }
+                if busy {
+                    ui.spinner();
+                }
+                ui.add_space(18.0);
+
+                let on = v.approval.unwrap_or(false);
+                let busy = self.approval_wanted.is_some_and(|w| Some(w) != v.approval);
+                let r = ui
+                    .add_enabled_ui(!busy, |ui| theme::switch(ui, on, "Approve each device"))
+                    .inner
+                    .on_hover_text(
+                        "On: every device waits for your approval before it can use the \
+                         network. Off: anyone can join (and anyone waiting is let in).",
+                    );
+                if r.clicked() {
+                    self.approval_wanted = Some(!on);
+                    cmds.push(Cmd::Approval(!on));
+                }
+                if busy {
+                    ui.spinner();
+                }
+                ui.add_space(18.0);
+
+                let on = v.sites_on.unwrap_or(false);
+                let busy = self.sites_wanted.is_some_and(|w| Some(w) != v.sites_on);
+                let r = ui
+                    .add_enabled_ui(!busy, |ui| theme::switch(ui, on, "Website log"))
+                    .inner
+                    .on_hover_text(
+                        "On: records the names of sites each device visits (Websites tab). \
+                         Off: stops recording; what's listed so far stays until you clear it.",
+                    );
+                if r.clicked() {
+                    self.sites_wanted = Some(!on);
+                    self.sites = !on;
+                    cmds.push(Cmd::Sites(!on));
+                }
+                if busy {
+                    ui.spinner();
+                }
+            });
         });
         if let Some(w) = &v.warning {
             ui.label(RichText::new(privacy::scrub(w)).color(ORANGE));
@@ -434,6 +537,7 @@ impl SoftApView {
                 (Tab::Attempting, "Attempting", v.attempting.len()),
                 (Tab::Past, "Past", v.past.len()),
                 (Tab::Blocked, "Blocked", v.blocked.len()),
+                (Tab::Websites, "Websites", v.site_count),
             ] {
                 let tip = match tab {
                     Tab::Connected => "Devices on the network now",
@@ -442,6 +546,7 @@ impl SoftApView {
                     }
                     Tab::Past => "Were connected, have left",
                     Tab::Blocked => "Refused whenever they try",
+                    Tab::Websites => "Sites each device visited, by name",
                 };
                 if ui
                     .selectable_label(self.tab == tab, format!("{label} ({n})"))
@@ -453,13 +558,31 @@ impl SoftApView {
             }
         });
         ui.separator();
+        let mut show_sites: Option<frames::Mac> = None;
         let list = match self.tab {
             Tab::Connected => &v.connected,
             Tab::Attempting => &v.attempting,
             Tab::Past => &v.past,
             Tab::Blocked => &v.blocked,
+            Tab::Websites => &Vec::new(),
         };
-        if list.is_empty() {
+        if self.tab == Tab::Websites {
+            let height = ui.available_height().max(160.0);
+            let mut clear = false;
+            ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                clear = sites_ui::show(
+                    ui,
+                    &mut self.web,
+                    "softap_sites",
+                    &v.sites,
+                    &v.hosts,
+                    v.sites_on,
+                ) == Some(sites_ui::Action::Clear);
+            });
+            if clear {
+                ap.shared().tracker.sites.clear();
+            }
+        } else if list.is_empty() {
             ui.label(
                 RichText::new(match self.tab {
                     Tab::Connected => {
@@ -468,13 +591,14 @@ impl SoftApView {
                     Tab::Attempting => "Nobody is trying to join right now.",
                     Tab::Past => "No devices have left yet.",
                     Tab::Blocked => "Nothing blocked.",
+                    Tab::Websites => "",
                 })
                 .weak(),
             );
         } else {
             let height = (ui.available_height() - 170.0).max(120.0);
             ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
-                device_table(
+                show_sites = device_table(
                     ui,
                     "softap_devices",
                     list,
@@ -485,22 +609,33 @@ impl SoftApView {
                 );
             });
         }
+        if let Some(mac) = show_sites {
+            self.tab = Tab::Websites;
+            self.web.device = Some(mac);
+        }
 
         ui.add_space(6.0);
-        egui::CollapsingHeader::new(format!("Activity ({})", v.log.len()))
-            .default_open(true)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(140.0)
-                    .show(ui, |ui| {
-                        if v.log.is_empty() {
-                            ui.label(RichText::new("Nothing yet.").weak());
-                        }
-                        for (t, msg) in &v.log {
-                            ui.label(format!("{}  {}", history::clock(*t), privacy::scrub(msg)));
-                        }
-                    });
-            });
+        if self.tab != Tab::Websites {
+            egui::CollapsingHeader::new(format!("Activity ({})", v.log.len()))
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.available_height() - 8.0).max(120.0))
+                        .show(ui, |ui| {
+                            if v.log.is_empty() {
+                                ui.label(RichText::new("Nothing yet.").weak());
+                            }
+                            ui.spacing_mut().interact_size.y = 0.0;
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            for (t, msg) in &v.log {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(history::clock(*t)).weak());
+                                    ui.label(privacy::scrub(msg));
+                                });
+                            }
+                        });
+                });
+        }
 
         for c in &cmds {
             ap.send(c);
@@ -512,7 +647,14 @@ impl SoftApView {
     }
 }
 
-fn snapshot(ap: &SoftAp) -> View {
+fn hosts_of(t: &Tracker) -> HashMap<frames::Mac, Option<String>> {
+    t.devices
+        .iter()
+        .map(|(m, d)| (*m, d.hostname.clone()))
+        .collect()
+}
+
+fn snapshot(ap: &SoftAp, with_sites: bool) -> View {
     let g = ap.shared();
     View {
         state: g.state.clone(),
@@ -529,6 +671,18 @@ fn snapshot(ap: &SoftAp) -> View {
         blocked: g.tracker.blocked_devices(),
         blocked_set: g.tracker.blocked.clone(),
         log: g.tracker.log.iter().take(50).cloned().collect(),
+        sites_on: g.sites,
+        site_count: g.tracker.sites.len(),
+        sites: if with_sites {
+            g.tracker.sites.values().cloned().collect()
+        } else {
+            Vec::new()
+        },
+        hosts: if with_sites {
+            hosts_of(&g.tracker)
+        } else {
+            HashMap::new()
+        },
         debug_files: g.debug_files.clone(),
     }
 }
@@ -541,7 +695,8 @@ fn device_table(
     blocked: &HashSet<frames::Mac>,
     cmds: &mut Vec<Cmd>,
     actions: bool,
-) {
+) -> Option<frames::Mac> {
+    let mut show_sites = None;
     let weak = ui.visuals().weak_text_color();
     let mut tb = TableBuilder::new(ui)
         .id_salt(id)
@@ -555,7 +710,7 @@ fn device_table(
         .column(Column::initial(80.0))
         .column(Column::initial(230.0).clip(true));
     if actions {
-        tb = tb.column(Column::remainder().at_least(150.0));
+        tb = tb.column(Column::remainder().at_least(220.0));
     }
     tb.header(22.0, |mut h| {
         let titles: &[&str] = if actions {
@@ -567,7 +722,7 @@ fn device_table(
         };
         for t in titles {
             h.col(|ui| {
-                ui.strong(*t);
+                ui.label(crate::theme::strong(*t));
             });
         }
     })
@@ -602,7 +757,7 @@ fn device_table(
                 ui.label(d.ip.as_deref().unwrap_or("-"));
             });
             row.col(|ui| {
-                ui.monospace(d.dbm.map_or("-".into(), |x| format!("{x} dBm")));
+                ui.label(d.dbm.map_or("-".into(), |x| format!("{x} dBm")));
             });
             row.col(|ui| {
                 ui.label(size(d.down_bytes));
@@ -616,6 +771,13 @@ fn device_table(
             });
             if actions {
                 row.col(|ui| {
+                    if ui
+                        .small_button("Websites")
+                        .on_hover_text("Sites this device visited")
+                        .clicked()
+                    {
+                        show_sites = Some(d.mac);
+                    }
                     let is_blocked = blocked.contains(&d.mac);
                     if d.state == DevState::Connected
                         && ui
@@ -640,73 +802,83 @@ fn device_table(
             }
         });
     });
+    show_sites
 }
 
 /// Devices waiting at the door, with Approve / Deny / Block.
 fn pending_panel(ui: &mut Ui, list: &[Device], cmds: &mut Vec<Cmd>) {
-    egui::Frame::new()
-        .stroke(Stroke::new(1.5, ORANGE))
-        .corner_radius(4.0)
-        .inner_margin(8.0)
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(format!("Waiting for your approval ({})", list.len()))
-                    .strong()
-                    .color(ORANGE),
-            );
-            egui::Grid::new("softap_pending")
-                .num_columns(4)
-                .spacing([14.0, 6.0])
-                .show(ui, |ui| {
-                    for d in list {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(shown_name(d)).strong());
-                            let mut sub = privacy::mac(&d.mac);
-                            if frames::is_local(&d.mac) {
-                                sub.push_str("  (private MAC)");
-                            }
-                            ui.label(RichText::new(sub).monospace().small().weak());
-                        });
-                        ui.label(d.dbm.map_or("-".into(), |x| format!("{x} dBm")));
-                        let status = match (d.state, d.waiting_since, d.preapproved) {
-                            (DevState::Pending, Some(t), _) => {
-                                let s = t.elapsed().as_secs();
-                                format!("waiting {}:{:02}", s / 60, s % 60)
-                            }
-                            (_, _, true) => "approved: it gets in on its next try".into(),
-                            _ => {
-                                "gave up waiting: approve it and it gets in on its next try".into()
-                            }
+    theme::callout(ui, ORANGE, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(format!("Waiting for your approval ({})", list.len()))
+                .family(theme::bold())
+                .color(ORANGE),
+        );
+        ui.add_space(2.0);
+        egui::Grid::new("softap_pending")
+            .num_columns(4)
+            .min_col_width(80.0)
+            .spacing([22.0, 10.0])
+            .show(ui, |ui| {
+                for d in list {
+                    ui.vertical(|ui| {
+                        ui.set_min_width(230.0);
+                        let name = shown_name(d);
+                        let mac = privacy::mac(&d.mac);
+                        let mut sub = if name == mac {
+                            "Unknown device".to_string()
+                        } else {
+                            mac
                         };
-                        ui.label(status);
-                        ui.horizontal(|ui| {
-                            if !d.preapproved
-                                && ui
-                                    .button(RichText::new("✔ Approve").color(GREEN))
-                                    .on_hover_text("Let it use the network until it disconnects")
-                                    .clicked()
-                            {
-                                cmds.push(Cmd::Approve(d.mac));
-                            }
-                            if ui
-                                .button("Deny")
-                                .on_hover_text("Turn it away this time")
+                        if frames::is_local(&d.mac) {
+                            sub.push_str("  ·  private MAC");
+                        }
+                        ui.add(egui::Label::new(theme::strong(name)).extend());
+                        ui.add(egui::Label::new(RichText::new(sub).small().weak()).extend());
+                    });
+                    ui.label(d.dbm.map_or("-".into(), |x| format!("{x} dBm")));
+                    let status = match (d.state, d.waiting_since, d.preapproved) {
+                        (DevState::Pending, Some(t), _) => {
+                            let s = t.elapsed().as_secs();
+                            format!("waiting {}:{:02}", s / 60, s % 60)
+                        }
+                        (_, _, true) => "approved: it gets in on its next try".into(),
+                        _ => "gave up waiting: approve it and it gets in on its next try".into(),
+                    };
+                    ui.label(status);
+                    ui.horizontal(|ui| {
+                        if !d.preapproved
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Approve").color(egui::Color32::WHITE),
+                                    )
+                                    .fill(GREEN),
+                                )
+                                .on_hover_text("Let it use the network until it disconnects")
                                 .clicked()
-                            {
-                                cmds.push(Cmd::Deny(d.mac));
-                            }
-                            if ui
-                                .button("Block")
-                                .on_hover_text("Turn it away, now and every time")
-                                .clicked()
-                            {
-                                cmds.push(Cmd::Block(d.mac));
-                            }
-                        });
-                        ui.end_row();
-                    }
-                });
-        });
+                        {
+                            cmds.push(Cmd::Approve(d.mac));
+                        }
+                        if ui
+                            .button("Deny")
+                            .on_hover_text("Turn it away this time")
+                            .clicked()
+                        {
+                            cmds.push(Cmd::Deny(d.mac));
+                        }
+                        if ui
+                            .button(RichText::new("Block").color(RED))
+                            .on_hover_text("Turn it away, now and every time")
+                            .clicked()
+                        {
+                            cmds.push(Cmd::Block(d.mac));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+    });
 }
 
 /// A device's name as shown (aliased in privacy mode).
@@ -754,6 +926,7 @@ mod tests {
     use super::*;
     use crate::nl80211::{IfType, Interface};
     use crate::softap::tests::sample;
+    use std::time::Instant;
 
     fn iface() -> InterfaceInfo {
         InterfaceInfo::from_nl(&Interface {
@@ -787,12 +960,33 @@ mod tests {
             view.ui(ui, &iface(), &nearby, Some("Stop the capture first"))
         });
 
-        view.ap = Some(SoftAp::fake(sample()));
-        for tab in [Tab::Connected, Tab::Attempting, Tab::Past, Tab::Blocked] {
+        let mut t = sample();
+        for l in [
+            "site 5e:10:20:30:40:50 dq 2 1000 5000000 rr1.sn-x.googlevideo.com",
+            "site 5e:10:20:30:40:50 ds 3 900 40000 www.example.org",
+        ] {
+            t.apply(&crate::softap::parse_line(l).unwrap(), Instant::now());
+        }
+        view.ap = Some(SoftAp::fake(t));
+        for tab in [
+            Tab::Connected,
+            Tab::Attempting,
+            Tab::Past,
+            Tab::Blocked,
+            Tab::Websites,
+        ] {
             view.tab = tab;
-            let _ = ctx.run_ui(Default::default(), |ui| {
-                view.ui(ui, &iface(), &nearby, None)
-            });
+            for group in [true, false] {
+                view.web = WebView::default();
+                if !group {
+                    let _ = ctx.run_ui(Default::default(), |ui| {
+                        view.ui(ui, &iface(), &nearby, None)
+                    });
+                }
+                let _ = ctx.run_ui(Default::default(), |ui| {
+                    view.ui(ui, &iface(), &nearby, None)
+                });
+            }
         }
         assert!(view.is_running());
         view.stop();
@@ -802,6 +996,11 @@ mod tests {
             1,
             "device history kept after stopping"
         );
+        assert_eq!(view.saved.sites.len(), 2, "website log kept after stopping");
+        // Setup again, now with the earlier runs' websites underneath.
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            view.ui(ui, &iface(), &nearby, None)
+        });
     }
 
     #[test]

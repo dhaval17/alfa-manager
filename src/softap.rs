@@ -67,6 +67,17 @@ pub enum Line {
         ip: String,
         host: Option<String>,
     },
+    /// The website log is on or off (confirmed by the helper).
+    Sites(bool),
+    /// Activity for one device and site name since the last report.
+    Site {
+        mac: Mac,
+        via: u8,
+        requests: u32,
+        up: u64,
+        down: u64,
+        domain: String,
+    },
     Warn(String),
     Error(String),
 }
@@ -124,6 +135,15 @@ pub fn parse_line(line: &str) -> Option<Line> {
             mac: mac(t.next())?,
             ip: t.next()?.to_string(),
             host: t.next().map(str::to_string),
+        },
+        "sites" => Line::Sites(t.next()? == "on"),
+        "site" => Line::Site {
+            mac: mac(t.next())?,
+            via: crate::sites::parse_via(t.next()?)?,
+            requests: t.next()?.parse().ok()?,
+            up: t.next()?.parse().ok()?,
+            down: t.next()?.parse().ok()?,
+            domain: crate::sites::clean_domain(t.next()?.as_bytes())?,
         },
         "warn" => Line::Warn(rest_after(1)),
         "error" => Line::Error(rest_after(1)),
@@ -203,11 +223,45 @@ impl Device {
     }
 }
 
+/// A website one device visited (by name): totals for this app session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Site {
+    pub mac: Mac,
+    pub domain: String,
+    pub first: SystemTime,
+    pub last: SystemTime,
+    pub last_at: Instant,
+    /// How it was seen (sites::VIA_* bits).
+    pub via: u8,
+    /// DNS lookups plus connections opened.
+    pub requests: u32,
+    pub up: u64,
+    pub down: u64,
+}
+
+/// Switches for a soft AP run.
+#[derive(Clone, Copy, Debug)]
+pub struct StartOptions {
+    /// Share this laptop's internet.
+    pub internet: bool,
+    /// Ask before letting each device in.
+    pub approval: bool,
+    /// Log the websites devices visit.
+    pub sites: bool,
+    /// Save a troubleshooting capture and log.
+    pub debug: bool,
+}
+
+/// Enough for hours of browsing by a few devices; the oldest go first.
+const MAX_SITES: usize = 20_000;
+
 #[derive(Default)]
 pub struct Tracker {
     pub devices: HashMap<Mac, Device>,
     pub blocked: HashSet<Mac>,
     pub log: VecDeque<(SystemTime, String)>,
+    /// Website log, by device and name.
+    pub sites: HashMap<(Mac, String), Site>,
 }
 
 impl Tracker {
@@ -322,9 +376,48 @@ impl Tracker {
                     self.note(format!("{who} got address {ip}"));
                 }
             }
+            Line::Site {
+                mac,
+                via,
+                requests,
+                up,
+                down,
+                domain,
+            } => {
+                let key = (*mac, domain.clone());
+                if !self.sites.contains_key(&key) && self.sites.len() >= MAX_SITES {
+                    let oldest = self
+                        .sites
+                        .iter()
+                        .min_by_key(|(_, s)| s.last_at)
+                        .map(|(k, _)| k.clone());
+                    if let Some(k) = oldest {
+                        self.sites.remove(&k);
+                    }
+                }
+                let wall = SystemTime::now();
+                let s = self.sites.entry(key).or_insert_with(|| Site {
+                    mac: *mac,
+                    domain: domain.clone(),
+                    first: wall,
+                    last: wall,
+                    last_at: now,
+                    via: 0,
+                    requests: 0,
+                    up: 0,
+                    down: 0,
+                });
+                s.via |= via;
+                s.requests = s.requests.saturating_add(*requests);
+                s.up += up;
+                s.down += down;
+                s.last = wall;
+                s.last_at = now;
+            }
             Line::Ready { .. }
             | Line::Internet(_)
             | Line::Approval(_)
+            | Line::Sites(_)
             | Line::Warn(_)
             | Line::Error(_) => {}
         }
@@ -400,6 +493,8 @@ pub struct Shared {
     pub internet: Option<bool>,
     /// "Ask before letting devices in", as confirmed by the helper.
     pub approval: Option<bool>,
+    /// Website log on, as confirmed by the helper.
+    pub sites: Option<bool>,
     pub tracker: Tracker,
     pub warning: Option<String>,
     pub started: Instant,
@@ -422,11 +517,15 @@ impl SoftAp {
         iface: &str,
         ssid: &str,
         freq: u32,
-        internet: bool,
-        approval: bool,
+        opts: StartOptions,
         tracker: Tracker,
-        debug: bool,
     ) -> std::io::Result<Self> {
+        let StartOptions {
+            internet,
+            approval,
+            sites,
+            debug,
+        } = opts;
         let debug_files = if debug { Some(debug_paths()?) } else { None };
         // Needs real root: dnsmasq binds the DHCP port and IP forwarding is
         // a root-owned setting, which file capabilities can't reach.
@@ -458,6 +557,7 @@ impl SoftAp {
             gateway: None,
             internet: None,
             approval: None,
+            sites: None,
             tracker,
             warning: None,
             started: Instant::now(),
@@ -514,6 +614,7 @@ impl SoftAp {
                         }
                         Some(Line::Internet(on)) => g.internet = Some(on),
                         Some(Line::Approval(on)) => g.approval = Some(on),
+                        Some(Line::Sites(on)) => g.sites = Some(on),
                         Some(line @ Line::Pending { .. }) => {
                             g.tracker.apply(&line, Instant::now());
                             if let Line::Pending { mac, .. } = line {
@@ -557,12 +658,15 @@ impl SoftAp {
                     );
                 }
             })?;
-        Ok(Self {
+        let mut ap = Self {
             stdin,
             shared,
             ssid: ssid.to_string(),
             freq,
-        })
+        };
+        // Read by the helper once it's running (stdin is buffered).
+        ap.send(&Cmd::Sites(sites));
+        Ok(ap)
     }
 
     pub fn shared(&self) -> MutexGuard<'_, Shared> {
@@ -633,9 +737,9 @@ fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-#[cfg(test)]
 impl SoftAp {
-    /// A running AP with the given tracker and no helper process.
+    /// A running AP with the given tracker and no helper process (tests and
+    /// `--demo`).
     pub fn fake(tracker: Tracker) -> Self {
         Self {
             stdin: None,
@@ -645,6 +749,7 @@ impl SoftAp {
                 gateway: Some("10.84.42.1".into()),
                 internet: Some(true),
                 approval: Some(true),
+                sites: Some(true),
                 tracker,
                 warning: None,
                 started: Instant::now(),
@@ -654,6 +759,180 @@ impl SoftAp {
             freq: 2437,
         }
     }
+}
+
+/// Made-up devices and websites for `--demo` (no real device or person).
+pub fn demo_tracker() -> Tracker {
+    let mut t = Tracker::default();
+    let now = Instant::now();
+    for l in [
+        "probe 5e:10:20:30:40:50 -54",
+        "joined 5e:10:20:30:40:50 -52 1",
+        "lease 5e:10:20:30:40:50 10.84.42.57 Pixel-7",
+        "sta 5e:10:20:30:40:50 -51 3400000 182000000",
+        "joined 6a:21:43:65:87:09 -63 2",
+        "lease 6a:21:43:65:87:09 10.84.42.61 iPhone",
+        "sta 6a:21:43:65:87:09 -62 910000 24500000",
+        "joined 3c:11:22:33:44:55 -70 3",
+        "lease 3c:11:22:33:44:55 10.84.42.88 lab-laptop",
+        "sta 3c:11:22:33:44:55 -70 120000 800000",
+        "left 3c:11:22:33:44:55 timed out",
+        "probe 0a:aa:aa:aa:aa:03 -77",
+        "pending 0a:aa:aa:aa:aa:01 -58",
+    ] {
+        if let Some(line) = parse_line(l) {
+            t.apply(&line, now);
+        }
+    }
+    // (device, via, requests, up, down, name, minutes ago)
+    let sites: [(&str, &str, u32, u64, u64, &str, u64); 16] = [
+        (
+            "5e:10:20:30:40:50",
+            "q",
+            14,
+            2_100_000,
+            151_000_000,
+            "rr3.sn-ab5l6nrs.googlevideo.com",
+            0,
+        ),
+        (
+            "5e:10:20:30:40:50",
+            "q",
+            6,
+            600_000,
+            22_400_000,
+            "rr1.sn-ab5l6nrz.googlevideo.com",
+            2,
+        ),
+        (
+            "5e:10:20:30:40:50",
+            "dq",
+            9,
+            90_000,
+            2_300_000,
+            "i.ytimg.com",
+            0,
+        ),
+        (
+            "5e:10:20:30:40:50",
+            "dq",
+            4,
+            60_000,
+            900_000,
+            "www.youtube.com",
+            1,
+        ),
+        (
+            "5e:10:20:30:40:50",
+            "ds",
+            3,
+            12_000,
+            41_000,
+            "play.googleapis.com",
+            6,
+        ),
+        (
+            "5e:10:20:30:40:50",
+            "ds",
+            2,
+            30_000,
+            380_000,
+            "www.gstatic.com",
+            6,
+        ),
+        (
+            "5e:10:20:30:40:50",
+            "ds",
+            5,
+            210_000,
+            1_200_000,
+            "mmg.whatsapp.net",
+            9,
+        ),
+        (
+            "6a:21:43:65:87:09",
+            "ds",
+            7,
+            80_000,
+            3_900_000,
+            "en.wikipedia.org",
+            0,
+        ),
+        (
+            "6a:21:43:65:87:09",
+            "ds",
+            12,
+            40_000,
+            6_800_000,
+            "upload.wikimedia.org",
+            0,
+        ),
+        (
+            "6a:21:43:65:87:09",
+            "ds",
+            3,
+            20_000,
+            160_000,
+            "www.bbc.co.uk",
+            4,
+        ),
+        (
+            "6a:21:43:65:87:09",
+            "ds",
+            2,
+            10_000,
+            90_000,
+            "static.files.bbci.co.uk",
+            4,
+        ),
+        (
+            "6a:21:43:65:87:09",
+            "ds",
+            6,
+            150_000,
+            4_100_000,
+            "scontent.cdninstagram.com",
+            12,
+        ),
+        (
+            "6a:21:43:65:87:09",
+            "ds",
+            4,
+            50_000,
+            2_700_000,
+            "scontent-ams2-1.xx.fbcdn.net",
+            12,
+        ),
+        ("6a:21:43:65:87:09", "d", 3, 0, 0, "gateway.icloud.com", 15),
+        ("6a:21:43:65:87:09", "h", 1, 900, 12_000, "neverssl.com", 18),
+        (
+            "3c:11:22:33:44:55",
+            "ds",
+            8,
+            60_000,
+            700_000,
+            "archive.ubuntu.com",
+            25,
+        ),
+    ];
+    let wall = SystemTime::now();
+    for (mac, via, req, up, down, name, ago) in sites {
+        let l = format!("site {mac} {via} {req} {up} {down} {name}");
+        let Some(line) = parse_line(&l) else { continue };
+        let at = now
+            .checked_sub(Duration::from_secs(ago * 60))
+            .unwrap_or(now);
+        t.apply(&line, at);
+        if let Line::Site { mac, domain, .. } = line
+            && let Some(s) = t.sites.get_mut(&(mac, domain))
+        {
+            s.last = wall - Duration::from_secs(ago * 60);
+            s.first = s.last - Duration::from_secs(60 + ago * 30);
+        }
+    }
+    t.note("Pixel-7 joined".into());
+    t.note("iPhone got address 10.84.42.61".into());
+    t
 }
 
 #[cfg(test)]
@@ -808,5 +1087,58 @@ pub mod tests {
         }
         let d = &t.devices[&PHONE];
         assert_eq!((d.up_bytes, d.down_bytes, d.connections), (160, 1520, 2));
+    }
+
+    #[test]
+    fn website_lines_add_up() {
+        use crate::sites::{Report, Tally, VIA_DNS, VIA_QUIC};
+        let mut t = Tracker::default();
+        let now = Instant::now();
+        let line = crate::softap_helper::site_line(&Report {
+            mac: PHONE,
+            domain: "rr1.googlevideo.com".into(),
+            tally: Tally {
+                via: VIA_DNS | VIA_QUIC,
+                requests: 2,
+                up: 100,
+                down: 5000,
+            },
+        });
+        for l in [
+            line.as_str(),
+            "site 5e:10:20:30:40:50 - 0 50 2500 rr1.googlevideo.com",
+        ] {
+            t.apply(&parse_line(l).expect(l), now);
+        }
+        let s = &t.sites[&(PHONE, "rr1.googlevideo.com".to_string())];
+        assert_eq!(
+            (s.via, s.requests, s.up, s.down),
+            (VIA_DNS | VIA_QUIC, 2, 150, 7500)
+        );
+        assert_eq!(parse_line("sites off"), Some(Line::Sites(false)));
+        for bad in [
+            "site 5e:10:20:30:40:50 dq 2 100 5000",
+            "site 5e:10:20:30:40:50 x 1 1 1 a.example.com",
+            "site 5e:10:20:30:40:50 d 1 1 1 a;b.example.com",
+            "site 5e:10:20:30:40:50 d 1 1 1 192.168.1.1",
+            "site nope d 1 1 1 a.example.com",
+            "site 5e:10:20:30:40:50 d -1 1 1 a.example.com",
+        ] {
+            assert_eq!(parse_line(bad), None, "{bad}");
+        }
+
+        // The table stays bounded: the longest-unseen names make room.
+        for n in 0..MAX_SITES + 5 {
+            let l = format!("site 5e:10:20:30:40:50 d 1 0 0 n{n}.example.com");
+            t.apply(
+                &parse_line(&l).unwrap(),
+                now + Duration::from_millis(n as u64),
+            );
+        }
+        assert_eq!(t.sites.len(), MAX_SITES);
+        assert!(
+            !t.sites
+                .contains_key(&(PHONE, "rr1.googlevideo.com".to_string()))
+        );
     }
 }

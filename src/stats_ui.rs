@@ -5,7 +5,7 @@ use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Ui, pos2, vec
 
 use crate::stats::{self, Facts, Stats};
 
-const ACCENT: Color32 = Color32::from_rgb(0x6f, 0xa8, 0xdc);
+const ACCENT: Color32 = crate::theme::BLUE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]

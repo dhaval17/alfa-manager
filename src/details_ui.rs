@@ -15,10 +15,8 @@ use crate::ap_details;
 use crate::history::Entry;
 use crate::oui;
 use crate::privacy;
+use crate::theme::{GREEN, ORANGE, RED};
 
-const GREEN: Color32 = Color32::from_rgb(0x3c, 0xb3, 0x71);
-const ORANGE: Color32 = Color32::from_rgb(0xe8, 0x9a, 0x2c);
-const RED: Color32 = Color32::from_rgb(0xd9, 0x4c, 0x4c);
 const BEEP_SOUND: &str = "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga";
 
 pub enum DetailsAction {

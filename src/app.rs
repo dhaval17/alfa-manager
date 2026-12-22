@@ -35,6 +35,7 @@ use crate::setup::{self, Step};
 use crate::softap_ui::{SoftApPrefs, SoftApView};
 use crate::stats::Facts;
 use crate::stats_ui::{Scope as StatsScope, StatsView};
+use crate::theme::{self, ORANGE, RED};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -117,6 +118,27 @@ pub struct Saved {
     alerts: AlertPrefs,
     softap: SoftApPrefs,
     pub privacy: bool,
+    /// Appearance: follow the system, or always dark / light.
+    appearance: Appearance,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Appearance {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl Appearance {
+    fn apply(self, ctx: &egui::Context) {
+        ctx.set_theme(match self {
+            Appearance::System => egui::ThemePreference::System,
+            Appearance::Dark => egui::ThemePreference::Dark,
+            Appearance::Light => egui::ThemePreference::Light,
+        });
+    }
 }
 
 impl Default for Saved {
@@ -142,6 +164,7 @@ impl Default for Saved {
             alerts: AlertPrefs::default(),
             softap: SoftApPrefs::default(),
             privacy: false,
+            appearance: Appearance::System,
         }
     }
 }
@@ -167,6 +190,8 @@ pub struct Options {
     pub tab: Option<String>,
     pub history_all: bool,
     pub select: Option<[u8; 6]>,
+    /// `--demo devices|websites`: a pretend Alfa running the soft AP.
+    pub demo: Option<String>,
 }
 
 pub struct AlfaApp {
@@ -220,10 +245,13 @@ pub struct AlfaApp {
     saved_checked: Instant,
     window_size: Option<[f32; 2]>,
     privacy: bool,
+    appearance: Appearance,
     settings_problem: Option<String>,
     /// Password-prompt setup in flight (a pkexec prompt may be open).
     setup_job: Option<(Step, mpsc::Receiver<Result<(), String>>)>,
     setup_status: Option<setup::Status>,
+    /// Showing made-up data: ignore the scanner, save nothing.
+    demo: bool,
     shot: Option<Screenshot>,
 }
 
@@ -275,9 +303,6 @@ const ALL_COLUMNS: [(&str, Option<AllSort>); 10] = [
     ("Last seen", Some(AllSort::LastSeen)),
     ("Runs", Some(AllSort::Runs)),
 ];
-
-const ORANGE: Color32 = Color32::from_rgb(0xe8, 0x9a, 0x2c);
-const RED: Color32 = Color32::from_rgb(0xd9, 0x4c, 0x4c);
 
 fn vendor_short(ap: &AccessPoint) -> String {
     oui::vendor(&ap.bssid).map(oui::short).unwrap_or_default()
@@ -356,9 +381,11 @@ impl AlfaApp {
             saved_checked: Instant::now(),
             window_size: sv.window,
             privacy: sv.privacy,
+            appearance: sv.appearance,
             settings_problem: opts.settings_problem.clone(),
             setup_job: None,
             setup_status: None,
+            demo: opts.demo.is_some(),
             shot: opts.screenshot.map(|path| Screenshot {
                 path,
                 started: Instant::now(),
@@ -378,8 +405,27 @@ impl AlfaApp {
         app.stats_view.scope = sv.stats_scope;
         app.alerts.apply_prefs(&sv.alerts);
         app.softap.apply_prefs(&sv.softap);
+        app.appearance.apply(&cc.egui_ctx);
         if let Some(p) = &app.settings_problem {
             app.export_note = Some((p.clone(), true, Instant::now()));
+        }
+        if let Some(what) = &opts.demo {
+            let iface = InterfaceInfo::demo();
+            if what != "capture" {
+                app.softap.demo(&iface.name, what);
+            }
+            app.snap = Snapshot {
+                selected: Some(iface.name.clone()),
+                interfaces: vec![iface],
+                refreshed: Some(Instant::now()),
+                ..Snapshot::default()
+            };
+            app.mon_activity = if what == "capture" {
+                MonActivity::Capture
+            } else {
+                MonActivity::SoftAp
+            };
+            app.card_open = false;
         }
         app
     }
@@ -408,6 +454,7 @@ impl AlfaApp {
             alerts: self.alerts.prefs(),
             softap: self.softap.prefs(),
             privacy: self.privacy,
+            appearance: self.appearance,
         }
     }
 
@@ -435,119 +482,165 @@ impl AlfaApp {
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        ui.add_space(6.0);
+        ui.add_space(8.0);
+        let iface = self.snap.selected_iface().cloned();
+        // Row 1: what you're managing, and how.
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Alfa Manager").strong());
-            ui.separator();
-
-            ui.label("Interface");
-            let current = self
-                .snap
-                .selected_iface()
-                .map(|i| privacy::scrub(&i.label()))
-                .unwrap_or_else(|| "none".into());
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt("iface")
-                .selected_text(current)
-                .width(260.0)
-                .show_ui(ui, |ui| {
-                    for iface in &self.snap.interfaces {
-                        let selected = self.snap.selected.as_ref() == Some(&iface.name);
-                        if ui
-                            .selectable_label(selected, privacy::scrub(&iface.label()))
-                            .clicked()
-                            && !selected
-                        {
-                            chosen = Some(iface.name.clone());
-                        }
-                    }
-                });
-            if let Some(name) = chosen {
-                self.select(None);
-                self.snap.aps.clear();
-                self.send(Command::SelectInterface(name));
-            }
-
-            let iface = self.snap.selected_iface().cloned();
-            let managed = iface.as_ref().is_none_or(|i| i.mode == IfType::Station);
-            let scan = ui
-                .add_enabled(managed, egui::Button::new("Scan now"))
-                .on_disabled_hover_text("Scanning needs managed mode");
-            if scan.clicked() {
-                self.send(Command::ScanNow);
-            }
-            let toggled = ui
-                .checkbox(&mut self.auto_scan, "Auto-scan every")
-                .changed();
-            let retimed = ui
-                .add(
-                    egui::DragValue::new(&mut self.interval_s)
-                        .range(5..=300)
-                        .suffix(" s"),
-                )
-                .changed();
-            if toggled || retimed {
-                let interval = self
-                    .auto_scan
-                    .then(|| Duration::from_secs(self.interval_s.into()));
-                self.send(Command::SetAutoScan(interval));
-            }
-
+            ui.label(
+                RichText::new("Alfa Manager")
+                    .family(theme::bold())
+                    .size(19.0),
+            );
+            ui.add_space(10.0);
+            self.card_picker(ui);
             if let Some(iface) = &iface {
-                ui.separator();
+                ui.add_space(10.0);
                 self.mode_buttons(ui, iface);
             }
         });
+        ui.add_space(2.0);
 
-        // Card details on the left, panel buttons on the right (the first
-        // row is full with the mode buttons).
+        // Row 2: the card at a glance; the app's panels and menus.
         ui.horizontal(|ui| {
-            if let Some(missing) = &self.snap.waiting_for {
-                ui.label(
-                    RichText::new(format!(
-                        "⚠ {} disconnected (unplugged or USB reset): showing another card until it's back",
-                        privacy::scrub(missing)
-                    ))
-                    .small()
-                    .color(ORANGE),
-                );
-            } else if let Some(iface) = self.snap.selected_iface() {
-                ui.label(RichText::new(privacy::scrub(&iface.details())).small().weak());
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.app_menu(ui);
-                ui.toggle_value(&mut self.card_open, "Card settings")
-                    .on_hover_text("TX power, country, MAC address, ad-hoc network, radio status");
+                if ui
+                    .add(egui::Button::new("Card settings").selected(self.card_open))
+                    .on_hover_text("TX power, country, MAC address, ad-hoc network, radio status")
+                    .clicked()
+                {
+                    self.card_open = !self.card_open;
+                }
                 self.alerts_menu(ui);
                 self.export_menu(ui);
-                ui.toggle_value(&mut self.privacy, "Privacy").on_hover_text(
-                    "Hide network names and addresses on screen, for screenshots and \
-                     screen-sharing. Exports and saved history stay real.",
-                );
+                if ui
+                    .add(egui::Button::new("Privacy").selected(self.privacy))
+                    .on_hover_text(
+                        "Hide network names and addresses on screen, for screenshots and \
+                         screen-sharing. Exports and saved history stay real.",
+                    )
+                    .clicked()
+                {
+                    self.privacy = !self.privacy;
+                }
+                // The facts get whatever room the buttons leave.
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    if let Some(missing) = &self.snap.waiting_for {
+                        ui.label(
+                            RichText::new(format!(
+                                "⚠ {} disconnected (unplugged or USB reset): showing another card until it's back",
+                                privacy::scrub(missing)
+                            ))
+                            .color(ORANGE),
+                        );
+                    } else if let Some(iface) = &iface {
+                        card_facts(ui, iface);
+                    }
+                });
             });
         });
 
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Filter by SSID, BSSID or security")
-                    .desired_width(260.0),
-            );
-            if !self.filter.is_empty() && ui.small_button("✕").clicked() {
-                self.filter.clear();
-            }
-            ui.checkbox(&mut self.show_hidden, "Show hidden networks");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let total = self.snap.aps.len();
-                let hidden = self.snap.aps.iter().filter(|a| a.ssid.is_none()).count();
-                ui.label(format!("{total} BSSIDs  ·  {hidden} hidden"));
+        // Row 3: scanning and the list filter, where there is a list.
+        let managed = iface.as_ref().is_none_or(|i| i.mode == IfType::Station);
+        if managed {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Scan now").clicked() {
+                    self.send(Command::ScanNow);
+                }
+                let toggled = ui
+                    .checkbox(&mut self.auto_scan, "Auto-scan every")
+                    .changed();
+                let retimed = ui
+                    .add_enabled(
+                        self.auto_scan,
+                        egui::DragValue::new(&mut self.interval_s)
+                            .range(5..=300)
+                            .suffix(" s"),
+                    )
+                    .changed();
+                if toggled || retimed {
+                    let interval = self
+                        .auto_scan
+                        .then(|| Duration::from_secs(self.interval_s.into()));
+                    self.send(Command::SetAutoScan(interval));
+                }
+                ui.separator();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("Filter by name, BSSID or security")
+                        .desired_width(280.0),
+                );
+                if !self.filter.is_empty()
+                    && ui
+                        .small_button("✕")
+                        .on_hover_text("Clear the filter")
+                        .clicked()
+                {
+                    self.filter.clear();
+                }
+                ui.checkbox(&mut self.show_hidden, "Show hidden networks");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let total = self.snap.aps.len();
+                    let hidden = self.snap.aps.iter().filter(|a| a.ssid.is_none()).count();
+                    ui.label(
+                        RichText::new(format!("{total} access points  ·  {hidden} hidden")).weak(),
+                    );
+                });
             });
-        });
-        ui.add_space(4.0);
+        }
+        ui.add_space(6.0);
+    }
+
+    /// Which Wi-Fi card the app manages.
+    fn card_picker(&mut self, ui: &mut Ui) {
+        let current = self
+            .snap
+            .selected_iface()
+            .map(|i| privacy::scrub(&i.label()))
+            .unwrap_or_else(|| "No Wi-Fi card".into());
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("iface")
+            .selected_text(current)
+            .width(250.0)
+            .show_ui(ui, |ui| {
+                for iface in &self.snap.interfaces {
+                    let selected = self.snap.selected.as_ref() == Some(&iface.name);
+                    if ui
+                        .selectable_label(selected, privacy::scrub(&iface.label()))
+                        .clicked()
+                        && !selected
+                    {
+                        chosen = Some(iface.name.clone());
+                    }
+                }
+            })
+            .response
+            .on_hover_text("The Wi-Fi card to manage");
+        if let Some(name) = chosen {
+            self.select(None);
+            self.snap.aps.clear();
+            self.send(Command::SelectInterface(name));
+        }
     }
 
     /// Managed | Monitor | Ad-hoc toggle for the selected interface.
     fn mode_buttons(&mut self, ui: &mut Ui, iface: &InterfaceInfo) {
+        egui::Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                self.mode_segments(ui, iface);
+            });
+        if self.pending.is_some() {
+            ui.spinner();
+        }
+    }
+
+    fn mode_segments(&mut self, ui: &mut Ui, iface: &InterfaceInfo) {
         const MODES: [(IfType, &str, &str); 3] = [
             (
                 IfType::Station,
@@ -569,7 +662,6 @@ impl AlfaApp {
                  Join or create one in Card settings. Takes the card away from NetworkManager.",
             ),
         ];
-        ui.label("Mode");
         let busy = self.pending.is_some();
         for (mode, label, tip) in MODES {
             let current = iface.mode == mode
@@ -627,9 +719,6 @@ impl AlfaApp {
                     },
                 );
             }
-        }
-        if busy {
-            ui.spinner();
         }
     }
 
@@ -1374,6 +1463,16 @@ impl AlfaApp {
             }
 
             ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Appearance");
+                let before = self.appearance;
+                ui.selectable_value(&mut self.appearance, Appearance::System, "System");
+                ui.selectable_value(&mut self.appearance, Appearance::Dark, "Dark");
+                ui.selectable_value(&mut self.appearance, Appearance::Light, "Light");
+                if self.appearance != before {
+                    self.appearance.apply(ui.ctx());
+                }
+            });
             ui.checkbox(&mut self.privacy, "Privacy mode").on_hover_text(
                 "Hide network names and addresses on screen. Exports and saved history stay real.",
             );
@@ -1843,7 +1942,9 @@ impl AlfaApp {
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
         let Some(shot) = &self.shot else { return };
         match shot.state.load(Ordering::Acquire) {
-            0 if !self.snap.aps.is_empty() && shot.started.elapsed() > shot.delay => {
+            0 if (!self.snap.aps.is_empty() || self.demo)
+                && shot.started.elapsed() > shot.delay =>
+            {
                 shot.state.store(1, Ordering::Release);
                 let (path, state, ctx2) = (shot.path.clone(), shot.state.clone(), ctx.clone());
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
@@ -1872,7 +1973,7 @@ impl Drop for AlfaApp {
     fn drop(&mut self) {
         self.netlog.save_now();
         // Screenshot runs are throwaway: don't let them change your settings.
-        if self.shot.is_none() {
+        if self.shot.is_none() && !self.demo {
             self.save_settings(true);
         }
     }
@@ -1884,6 +1985,9 @@ impl eframe::App for AlfaApp {
         // while the window was hidden is lost from the history.
         let mut fresh = false;
         while let Ok(snap) = self.scanner.snapshots.try_recv() {
+            if self.demo {
+                continue; // made-up data stays on screen
+            }
             self.history.record(&snap);
             self.snap = snap;
             fresh = true;
@@ -1926,7 +2030,7 @@ impl eframe::App for AlfaApp {
         if size.x >= 100.0 && size.y >= 100.0 {
             self.window_size = Some([size.x.round(), size.y.round()]);
         }
-        if self.shot.is_none() {
+        if self.shot.is_none() && !self.demo {
             self.save_settings(false);
         }
 
@@ -1990,7 +2094,9 @@ impl eframe::App for AlfaApp {
                 }
             }
         }
-        if self.history_open {
+        if !managed {
+            // Monitor, ad-hoc, soft AP: the history is paused; give the room back.
+        } else if self.history_open {
             egui::Panel::bottom("history")
                 .resizable(true)
                 .default_size(300.0)
@@ -2013,6 +2119,36 @@ impl eframe::App for AlfaApp {
         self.confirm_dialog(&ctx);
         self.handle_screenshot(&ctx);
     }
+}
+
+/// The selected card at a glance; everything else on hover.
+fn card_facts(ui: &mut Ui, iface: &InterfaceInfo) {
+    ui.spacing_mut().item_spacing.x = 14.0;
+    if iface.is_alfa_awus036h() {
+        theme::pill(ui, "Alfa AWUS036H", theme::BLUE);
+    } else if let Some(d) = &iface.driver {
+        theme::pill(ui, d, theme::GREY);
+    }
+    let mode = match iface.mode {
+        IfType::Station => "managed",
+        IfType::Monitor => "monitor",
+        IfType::AdHoc => "ad-hoc",
+        _ => iface.mode.as_str(),
+    };
+    theme::fact(ui, "Mode", mode);
+    if let Some(ch) = iface.freq.and_then(ap::channel_from_freq) {
+        theme::fact(ui, "Channel", ch.to_string());
+    }
+    if let Some(tx) = iface.txpower_dbm {
+        theme::fact(ui, "TX", format!("{tx:.0} dBm"));
+    }
+    match &iface.ssid {
+        Some(s) if iface.mode == IfType::AdHoc => theme::fact(ui, "Joined", privacy::ssid(s)),
+        Some(s) => theme::fact(ui, "Connected to", privacy::ssid(s)),
+        None => theme::fact(ui, "Link", iface.link_state()),
+    };
+    ui.label(RichText::new("Details").weak().underline())
+        .on_hover_text(privacy::scrub(&iface.details()).replace("  ·  ", "\n"));
 }
 
 fn quality_bar(ui: &mut Ui, ap: &AccessPoint, stale: bool) {
@@ -2051,7 +2187,7 @@ fn sort_header<K: Copy + PartialEq>(
     desc_by_default: impl Fn(K) -> bool,
 ) {
     let Some(key) = key else {
-        ui.strong(title);
+        ui.label(theme::strong(title));
         return;
     };
     let arrow = match (*sort == key, *desc) {
@@ -2059,8 +2195,7 @@ fn sort_header<K: Copy + PartialEq>(
         (true, false) => " ⏶",
         _ => "",
     };
-    let resp =
-        ui.add(egui::Button::new(RichText::new(format!("{title}{arrow}")).strong()).frame(false));
+    let resp = ui.add(egui::Button::new(theme::strong(format!("{title}{arrow}"))).frame(false));
     if resp.clicked() {
         if *sort == key {
             *desc = !*desc;
@@ -2137,10 +2272,10 @@ fn quality_color(q: u8) -> Color32 {
 
 fn security_color(level: SecLevel) -> Color32 {
     match level {
-        SecLevel::Open => Color32::from_rgb(0xd9, 0x4c, 0x4c),
-        SecLevel::Weak => Color32::from_rgb(0xe8, 0x9a, 0x2c),
-        SecLevel::Good => Color32::from_rgb(0x6f, 0xa8, 0xdc),
-        SecLevel::Strong => Color32::from_rgb(0x3c, 0xb3, 0x71),
+        SecLevel::Open => theme::RED,
+        SecLevel::Weak => theme::ORANGE,
+        SecLevel::Good => theme::BLUE,
+        SecLevel::Strong => theme::GREEN,
     }
 }
 

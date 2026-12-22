@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, vec2};
+use eframe::egui::{self, Align, Align2, FontId, Layout, RichText, Sense, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::ap::{channel_from_freq, format_mac};
@@ -13,9 +13,8 @@ use crate::frames::{self, Mac};
 use crate::monitor::{Client, Counters, InjectResult, MonAp, Session, State};
 use crate::monitor_helper::Cmd;
 use crate::privacy;
+use crate::theme::{GREEN, ORANGE};
 
-const GREEN: Color32 = Color32::from_rgb(0x3c, 0xb3, 0x71);
-const ORANGE: Color32 = Color32::from_rgb(0xe8, 0x9a, 0x2c);
 const COMMON_2G: [u32; 3] = [2412, 2437, 2462];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,7 +104,12 @@ impl MonitorView {
             ui.separator();
             if self.session.is_none() {
                 let start = ui
-                    .button(RichText::new("▶ Start capture").strong())
+                    .add(
+                        egui::Button::new(
+                            RichText::new("▶  Start capture").color(egui::Color32::WHITE),
+                        )
+                        .fill(GREEN),
+                    )
                     .on_hover_text(
                         "Read the card's raw frame stream. Asks for your password \
                      (unless the app has CAP_NET_RAW and CAP_NET_ADMIN).",
@@ -544,7 +548,7 @@ fn ap_table(ui: &mut Ui, v: &View, needle: &str) {
                 ("Last seen", ""),
             ] {
                 h.col(|ui| {
-                    let r = ui.strong(t);
+                    let r = ui.label(crate::theme::strong(t));
                     if !tip.is_empty() {
                         r.on_hover_text(tip);
                     }
@@ -662,7 +666,7 @@ fn client_table(ui: &mut Ui, v: &View, needle: &str, probes_only: bool) {
     tb.header(22.0, |mut h| {
         for t in titles {
             h.col(|ui| {
-                ui.strong(*t);
+                ui.label(crate::theme::strong(*t));
             });
         }
     })

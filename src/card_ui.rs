@@ -2,7 +2,7 @@
 //! ad-hoc network. It only collects input; it returns the [`Action`] the user
 //! asked for and the app decides how to run it.
 
-use eframe::egui::{self, Color32, RichText, Ui};
+use eframe::egui::{self, RichText, Ui};
 
 use crate::ap::channel_from_freq;
 use crate::device::InterfaceInfo;
@@ -10,10 +10,7 @@ use crate::netdev;
 use crate::nl80211::{IfType, RRF_DFS, RRF_NO_IR, RRF_NO_OFDM, RegDomain, RegRule};
 use crate::privacy;
 use crate::privileged::{self, Action, MAX_TXPOWER_DBM};
-
-const GREEN: Color32 = Color32::from_rgb(0x3c, 0xb3, 0x71);
-const ORANGE: Color32 = Color32::from_rgb(0xe8, 0x9a, 0x2c);
-const RED: Color32 = Color32::from_rgb(0xd9, 0x4c, 0x4c);
+use crate::theme::{GREEN, ORANGE, RED};
 
 pub struct CardForm {
     /// Inputs are re-filled from the card when another interface is picked.

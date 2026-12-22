@@ -191,6 +191,9 @@ fn chart(
         let (ka, kb) = (key(a), key(b));
         ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
     });
+    // Names are placed after the curves, most important first, so they
+    // never pile up on each other: (anchor, name, colour, selected, dBm).
+    let mut labels: Vec<(Pos2, String, Color32, bool, f32)> = Vec::new();
     for ap in order {
         let Some(dbm) = ap.signal_dbm else { continue };
         let (lo, hi) = (ap.span_mhz.0 as f32, ap.span_mhz.1 as f32);
@@ -214,13 +217,37 @@ fn chart(
         if ap.ssid.is_none() && !is_sel {
             continue;
         }
-        painter.text(
-            pos2(x(mid), y(dbm) - 2.0),
-            Align2::CENTER_BOTTOM,
+        labels.push((
+            pos2(x(mid), y(dbm) - 3.0),
             privacy::ssid_opt(ap.ssid.as_deref()),
-            FontId::proportional(if is_sel { 12.0 } else { 10.0 }),
             color,
-        );
+            is_sel,
+            dbm,
+        ));
+    }
+    labels.sort_by(|a, b| b.3.cmp(&a.3).then(b.4.total_cmp(&a.4)));
+    let backing = ui.visuals().extreme_bg_color.gamma_multiply(0.85);
+    let mut placed: Vec<Rect> = Vec::new();
+    for (anchor, name, color, is_sel, _) in labels {
+        let font = FontId::proportional(if is_sel { 13.0 } else { 11.5 });
+        let galley = painter.layout_no_wrap(name, font, color);
+        let size = galley.size();
+        let at = |dy: f32| {
+            Rect::from_min_size(pos2(anchor.x - size.x / 2.0, anchor.y - size.y - dy), size)
+                .expand2(vec2(3.0, 1.0))
+        };
+        let free = |r: &Rect| r.top() >= plot.top() && !placed.iter().any(|p| p.intersects(*r));
+        // Its own spot, or one line up; otherwise leave it to the hover list.
+        let Some(r) = [at(0.0), at(size.y + 3.0)]
+            .into_iter()
+            .find(|r| free(r))
+            .or(is_sel.then(|| at(0.0)))
+        else {
+            continue;
+        };
+        painter.rect_filled(r, 3.0, backing);
+        painter.galley(r.min + vec2(3.0, 1.0), galley, color);
+        placed.push(r);
     }
 
     if let Some(p) = resp.hover_pos()
@@ -295,7 +322,7 @@ fn advice(ui: &mut Ui, title: &str, scores: &[ChannelScore], show_best: usize) {
                 "Crowding",
             ] {
                 h.col(|ui| {
-                    ui.strong(t);
+                    ui.label(crate::theme::strong(t));
                 });
             }
         })
