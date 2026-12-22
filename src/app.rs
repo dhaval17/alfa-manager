@@ -1,5 +1,6 @@
 //! The egui window: interface picker, scan controls and the AP table.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -11,12 +12,17 @@ use eframe::egui::{
 };
 use egui_extras::{Column, TableBuilder};
 
+use crate::alerts::Alerts;
+use crate::analysis::{self, TwinFlag, TwinLevel};
+use crate::analysis_ui::ChannelsView;
 use crate::ap::{self, AccessPoint, SecLevel};
 use crate::card_ui::CardForm;
+use crate::details_ui::{DetailsAction, DetailsView};
 use crate::device::InterfaceInfo;
 use crate::history::{self, Entry, History};
 use crate::monitor_ui::MonitorView;
 use crate::nl80211::IfType;
+use crate::oui;
 use crate::privileged::{self, Action};
 use crate::scanner::{self, Command, Level, Snapshot};
 
@@ -24,6 +30,7 @@ use crate::scanner::{self, Command, Level, Snapshot};
 enum SortKey {
     Ssid,
     Bssid,
+    Vendor,
     Channel,
     Signal,
     Quality,
@@ -32,9 +39,10 @@ enum SortKey {
     Seen,
 }
 
-const COLUMNS: [(&str, Option<SortKey>); 9] = [
+const COLUMNS: [(&str, Option<SortKey>); 10] = [
     ("SSID", Some(SortKey::Ssid)),
     ("BSSID", Some(SortKey::Bssid)),
+    ("Vendor", Some(SortKey::Vendor)),
     ("Ch", Some(SortKey::Channel)),
     ("Signal", Some(SortKey::Signal)),
     ("Quality", Some(SortKey::Quality)),
@@ -79,6 +87,8 @@ pub struct Options {
     pub screenshot_delay: Duration,
     /// Open the Card settings panel at start.
     pub card_open: bool,
+    pub tab_channels: bool,
+    pub select: Option<[u8; 6]>,
 }
 
 pub struct AlfaApp {
@@ -103,9 +113,32 @@ pub struct AlfaApp {
     card_form: CardForm,
     /// Live capture view and session (monitor mode).
     monitor: MonitorView,
+    main_tab: MainTab,
+    /// AP shown in the detail panel.
+    selected: Option<[u8; 6]>,
+    details: DetailsView,
+    channels: ChannelsView,
+    alerts: Alerts,
+    /// Possible evil twins in the current list.
+    twins: HashMap<[u8; 6], TwinFlag>,
+    /// Latest alert, shown in the status bar for a while.
+    alert_flash: Option<(String, Instant)>,
     /// Changes apply without a password prompt (root or CAP_NET_ADMIN).
     direct: bool,
     shot: Option<Screenshot>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MainTab {
+    Networks,
+    Channels,
+}
+
+const ORANGE: Color32 = Color32::from_rgb(0xe8, 0x9a, 0x2c);
+const RED: Color32 = Color32::from_rgb(0xd9, 0x4c, 0x4c);
+
+fn vendor_short(ap: &AccessPoint) -> String {
+    oui::vendor(&ap.bssid).map(oui::short).unwrap_or_default()
 }
 
 struct Confirm {
@@ -151,6 +184,17 @@ impl AlfaApp {
             card_open: opts.card_open,
             card_form: CardForm::default(),
             monitor: MonitorView::default(),
+            main_tab: if opts.tab_channels {
+                MainTab::Channels
+            } else {
+                MainTab::Networks
+            },
+            selected: opts.select,
+            details: DetailsView::default(),
+            channels: ChannelsView::default(),
+            alerts: Alerts::default(),
+            twins: HashMap::new(),
+            alert_flash: None,
             direct: privileged::has_net_admin(),
             shot: opts.screenshot.map(|path| Screenshot {
                 path,
@@ -190,6 +234,7 @@ impl AlfaApp {
                     }
                 });
             if let Some(name) = chosen {
+                self.select(None);
                 self.snap.aps.clear();
                 self.send(Command::SelectInterface(name));
             }
@@ -226,6 +271,7 @@ impl AlfaApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.toggle_value(&mut self.card_open, "Card settings")
                     .on_hover_text("TX power, country, MAC address, ad-hoc network, radio status");
+                self.alerts_menu(ui);
             });
         });
 
@@ -408,6 +454,10 @@ impl AlfaApp {
                 ui.label(format!(
                     "{what}... approve the password prompt if one appears"
                 ));
+            } else if let Some((msg, at)) = &self.alert_flash
+                && at.elapsed() < Duration::from_secs(10)
+            {
+                ui.label(RichText::new(format!("🔔 {msg}")).color(ORANGE));
             } else if let Some(st) = [self.snap.scan.as_ref(), self.snap.card.as_ref()]
                 .into_iter()
                 .flatten()
@@ -460,6 +510,7 @@ impl AlfaApp {
                 SortKey::Security => a.sec_level.cmp(&b.sec_level),
                 SortKey::Standard => a.generation.cmp(&b.generation),
                 SortKey::Seen => a.seen_ms_ago.cmp(&b.seen_ms_ago),
+                SortKey::Vendor => vendor_short(a).cmp(&vendor_short(b)),
             };
             // Ties: strongest first, so equal groups stay readable.
             let ord = if self.sort_desc { ord.reverse() } else { ord };
@@ -496,18 +547,59 @@ impl AlfaApp {
             return;
         }
 
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.main_tab, MainTab::Networks, "Networks");
+            ui.selectable_value(&mut self.main_tab, MainTab::Channels, "Channels")
+                .on_hover_text(
+                    "Who uses which frequencies, and the quietest channel for your router",
+                );
+            let warn = self
+                .twins
+                .values()
+                .filter(|t| t.level == TwinLevel::Warn)
+                .count();
+            if warn > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ {warn} possible evil twin{}",
+                        if warn == 1 { "" } else { "s" }
+                    ))
+                    .color(RED),
+                )
+                .on_hover_text(
+                    "A network copies another's name with weaker security. See the ⚠ rows.",
+                );
+            }
+            if self.selected.is_none() {
+                ui.label(RichText::new("Click a network for details").small().weak());
+            }
+        });
+        if self.main_tab == MainTab::Channels {
+            if let Some(iface) = self.snap.selected_iface().cloned() {
+                let selected = self.selected_ap();
+                self.channels
+                    .ui(ui, &self.snap.aps, &iface, selected.as_ref());
+            }
+            return;
+        }
+
         let (mut sort, mut sort_desc) = (self.sort, self.sort_desc);
         let rows = self.visible_rows();
         let weak = ui.visuals().weak_text_color();
         let ok_green = Color32::from_rgb(0x3c, 0xb3, 0x71);
+        let selected = self.selected;
+        let twins = &self.twins;
+        let mut clicked = None;
 
         TableBuilder::new(ui)
             .id_salt("current")
             .striped(true)
             .resizable(true)
+            .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::initial(220.0).at_least(100.0).clip(true))
             .column(Column::initial(135.0))
+            .column(Column::initial(100.0).clip(true))
             .column(Column::initial(36.0))
             .column(Column::initial(72.0))
             .column(Column::initial(150.0))
@@ -534,6 +626,7 @@ impl AlfaApp {
             .body(|body| {
                 body.rows(22.0, rows.len(), |mut row| {
                     let ap = rows[row.index()];
+                    row.set_selected(selected == Some(ap.bssid));
                     let stale = ap.seen_ms_ago.is_some_and(|ms| ms > STALE_MS);
                     let text = |s: String| {
                         let t = RichText::new(s);
@@ -551,9 +644,24 @@ impl AlfaApp {
                         };
                         let name = if ap.associated { name.strong() } else { name };
                         ui.label(name);
+                        if let Some(t) = twins.get(&ap.bssid) {
+                            let (sym, color) = match t.level {
+                                TwinLevel::Warn => ("⚠", RED),
+                                TwinLevel::Note => ("ℹ", weak),
+                            };
+                            ui.label(RichText::new(sym).color(color))
+                                .on_hover_text(&t.reason);
+                        }
                     });
                     row.col(|ui| {
                         ui.label(text(ap.bssid_str()).monospace());
+                    });
+                    row.col(|ui| {
+                        let v = vendor_short(ap);
+                        let resp = ui.label(text(v));
+                        if let Some(full) = oui::vendor(&ap.bssid) {
+                            resp.on_hover_text(full);
+                        }
                     });
                     row.col(|ui| {
                         let ch = ap.channel.map(|c| c.to_string()).unwrap_or_default();
@@ -605,11 +713,102 @@ impl AlfaApp {
                             .unwrap_or_default();
                         ui.label(text(s));
                     });
+                    if row.response().clicked() {
+                        clicked = Some(ap.bssid);
+                    }
                 });
             });
 
         self.sort = sort;
         self.sort_desc = sort_desc;
+        if let Some(b) = clicked {
+            self.select((self.selected != Some(b)).then_some(b));
+        }
+    }
+
+    /// The selected AP: from the live list, or its last state in the history.
+    fn selected_ap(&self) -> Option<AccessPoint> {
+        let bssid = self.selected?;
+        self.snap
+            .aps
+            .iter()
+            .find(|a| a.bssid == bssid)
+            .cloned()
+            .or_else(|| {
+                let iface = self.snap.selected.as_deref()?;
+                self.history.entry(iface, &bssid).map(|e| e.ap.clone())
+            })
+    }
+
+    fn select(&mut self, bssid: Option<[u8; 6]>) {
+        if bssid != self.selected && self.details.finding {
+            self.details.finding = false;
+            self.send(Command::Focus(None));
+        }
+        self.selected = bssid;
+    }
+
+    fn alerts_menu(&mut self, ui: &mut Ui) {
+        let n = self.alerts.log.len();
+        let label = if n > 0 {
+            format!("Alerts ({n})")
+        } else {
+            "Alerts".to_string()
+        };
+        ui.menu_button(label, |ui| {
+            ui.set_min_width(400.0);
+            ui.label(RichText::new("Tell me about").strong());
+            ui.checkbox(&mut self.alerts.twins, "Possible evil twins");
+            ui.checkbox(
+                &mut self.alerts.new_networks,
+                "New networks (after the first 30 s)",
+            );
+            ui.checkbox(&mut self.alerts.desktop, "Also show desktop notifications");
+            ui.separator();
+            ui.label(RichText::new("Watched networks").strong());
+            if self.alerts.watched.is_empty() {
+                ui.label(
+                    RichText::new("None yet: open a network's details and tick Watch.").weak(),
+                );
+            }
+            let mut remove = None;
+            for (bssid, w) in &self.alerts.watched {
+                ui.horizontal(|ui| {
+                    ui.label(&w.name);
+                    ui.label(RichText::new(ap::format_mac(bssid)).monospace().weak());
+                    if let Some(m) = w.min_dbm {
+                        ui.label(RichText::new(format!("alert below {m} dBm")).weak());
+                    }
+                    if ui
+                        .small_button("✕")
+                        .on_hover_text("Stop watching")
+                        .clicked()
+                    {
+                        remove = Some(*bssid);
+                    }
+                });
+            }
+            if let Some(b) = remove {
+                self.alerts.unwatch(&b);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Recent").strong());
+                if !self.alerts.log.is_empty() && ui.small_button("Clear").clicked() {
+                    self.alerts.log.clear();
+                }
+            });
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    if self.alerts.log.is_empty() {
+                        ui.label(RichText::new("Nothing yet.").weak());
+                    }
+                    for (t, msg) in &self.alerts.log {
+                        ui.label(format!("{}  {msg}", history::clock(*t)));
+                    }
+                });
+        });
     }
 
     /// Title row of the history pane; also the whole pane when collapsed.
@@ -730,10 +929,13 @@ impl AlfaApp {
         let now = Instant::now();
         let start = self.history.started().map_or(now, |(at, _)| at);
 
+        let selected = self.selected;
+        let mut clicked = None;
         TableBuilder::new(ui)
             .id_salt("history")
             .striped(true)
             .resizable(true)
+            .sense(Sense::click())
             .auto_shrink(false)
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::initial(82.0))
@@ -766,6 +968,7 @@ impl AlfaApp {
             .body(|body| {
                 body.rows(22.0, rows.len(), |mut row| {
                     let e = rows[row.index()];
+                    row.set_selected(selected == Some(e.ap.bssid));
                     let gone = !e.in_range;
                     let text = |s: String| {
                         let t = RichText::new(s);
@@ -824,11 +1027,17 @@ impl AlfaApp {
                             ago(e.last_seen_at.elapsed())
                         )));
                     });
+                    if row.response().clicked() {
+                        clicked = Some(e.ap.bssid);
+                    }
                 });
             });
 
         self.hsort = sort;
         self.hsort_desc = sort_desc;
+        if let Some(b) = clicked {
+            self.select((self.selected != Some(b)).then_some(b));
+        }
     }
 
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
@@ -862,14 +1071,36 @@ impl eframe::App for AlfaApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         // Fold in every snapshot (not just the newest), so nothing heard
         // while the window was hidden is lost from the history.
+        let mut fresh = false;
         while let Ok(snap) = self.scanner.snapshots.try_recv() {
             self.history.record(&snap);
             self.snap = snap;
+            fresh = true;
             // The worker reports back once the switch (and any prompt) is done.
             if let (Some((_, asked)), Some(done)) = (&self.pending, self.snap.card.as_ref())
                 && done.at >= *asked
             {
                 self.pending = None;
+            }
+        }
+
+        // New AP list: re-check for evil twins and raise alerts (managed mode only).
+        if fresh
+            && self.snap.error.is_none()
+            && self.snap.refreshed.is_some()
+            && let Some(iface) = self.snap.selected_iface().cloned()
+            && iface.mode == IfType::Station
+        {
+            self.twins = analysis::twin_flags(&self.snap.aps);
+            let msgs = self
+                .alerts
+                .check(&iface.name, &self.snap.aps, &self.twins, Instant::now());
+            if let Some(last) = msgs.last() {
+                let text = match msgs.len() {
+                    1 => last.clone(),
+                    n => format!("{last} (+{} more in Alerts)", n - 1),
+                };
+                self.alert_flash = Some((text, Instant::now()));
             }
         }
 
@@ -891,6 +1122,39 @@ impl eframe::App for AlfaApp {
                 .default_size(360.0)
                 .min_size(300.0)
                 .show(ui, |ui| self.card_panel(ui));
+        }
+        let managed = self
+            .snap
+            .selected_iface()
+            .is_some_and(|i| i.mode == IfType::Station);
+        if managed && let Some(ap) = self.selected_ap() {
+            let in_range = self.snap.aps.iter().any(|a| a.bssid == ap.bssid);
+            let mut actions = Vec::new();
+            egui::Panel::right("details")
+                .resizable(true)
+                .default_size(400.0)
+                .min_size(320.0)
+                .show(ui, |ui| {
+                    let entry = self
+                        .snap
+                        .selected
+                        .as_deref()
+                        .and_then(|i| self.history.entry(i, &ap.bssid));
+                    actions = self.details.ui(
+                        ui,
+                        &ap,
+                        in_range,
+                        entry,
+                        self.twins.get(&ap.bssid),
+                        &mut self.alerts,
+                    );
+                });
+            for a in actions {
+                match a {
+                    DetailsAction::Close => self.select(None),
+                    DetailsAction::Find(freq) => self.send(Command::Focus(freq)),
+                }
+            }
         }
         if self.history_open {
             egui::Panel::bottom("history")

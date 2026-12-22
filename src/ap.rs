@@ -35,6 +35,11 @@ pub struct AccessPoint {
     pub seen_ms_ago: Option<u32>,
     /// This interface is associated with this AP right now.
     pub associated: bool,
+    /// Frequencies the AP's channel occupies (MHz), for the congestion chart.
+    pub span_mhz: (u32, u32),
+    /// Capability field and raw information elements, for the detail view.
+    pub capability: u16,
+    pub ies: Vec<u8>,
 }
 
 impl AccessPoint {
@@ -73,12 +78,7 @@ impl AccessPoint {
             generation = Some(7);
         }
 
-        let width_mhz = match ies.vht_width {
-            Some(1) => 80,
-            Some(2) | Some(3) => 160,
-            _ if ies.ht_40 => 40,
-            _ => 20,
-        };
+        let (width_mhz, span_mhz) = channel_span(raw.freq, &ies);
 
         Self {
             bssid: raw.bssid,
@@ -98,6 +98,9 @@ impl AccessPoint {
             seen_ms_ago: raw.seen_ms_ago,
             // NL80211_BSS_STATUS: 0 authenticated, 1 associated, 2 IBSS joined
             associated: matches!(raw.status, Some(1) | Some(2)),
+            span_mhz,
+            capability: raw.capability,
+            ies: raw.ies.clone(),
         }
     }
 
@@ -167,8 +170,12 @@ struct Ies {
     wps: bool,
     ht: bool,
     ht_40: bool,
+    /// HT secondary channel: 1 = above, 3 = below the primary.
+    ht_sec_offset: u8,
     vht: bool,
     vht_width: Option<u8>,
+    /// VHT operation centre segments (channel numbers).
+    vht_seg: (u8, u8),
     he: bool,
     eht: bool,
 }
@@ -204,10 +211,19 @@ fn parse_ies(data: &[u8]) -> Ies {
             3 => ies.ds_channel = v.first().copied(),
             45 => ies.ht = true,
             // HT operation: secondary channel offset set + STA channel width 40
-            61 if v.len() >= 2 => ies.ht_40 = v[1] & 0x03 != 0 && v[1] & 0x04 != 0,
+            61 if v.len() >= 2 => {
+                ies.ht_40 = v[1] & 0x03 != 0 && v[1] & 0x04 != 0;
+                ies.ht_sec_offset = v[1] & 0x03;
+            }
             48 => ies.rsn = Some(parse_rsn(v)),
             191 => ies.vht = true,
-            192 => ies.vht_width = v.first().copied(),
+            192 => {
+                ies.vht_width = v.first().copied();
+                ies.vht_seg = (
+                    v.get(1).copied().unwrap_or(0),
+                    v.get(2).copied().unwrap_or(0),
+                );
+            }
             221 if v.len() >= 4 && v[..3] == [0x00, 0x50, 0xf2] => match v[3] {
                 1 => ies.wpa1 = true,
                 4 => ies.wps = true,
@@ -291,6 +307,33 @@ fn security(ies: &Ies, capability: u16) -> (String, SecLevel) {
         base.to_string()
     };
     (label, level)
+}
+
+/// Channel width and the frequency range it covers.
+fn channel_span(freq: u32, ies: &Ies) -> (u16, (u32, u32)) {
+    let is_5g = (4900..5900).contains(&freq);
+    let (seg0, seg1) = ies.vht_seg;
+    let vht_centre = |seg: u8| 5000 + 5 * u32::from(seg);
+    match ies.vht_width {
+        // 80 MHz, or 160 MHz signalled the newer way (seg1 is the 160 centre).
+        Some(1) if is_5g && seg0 != 0 => {
+            if seg1 != 0 && seg1.abs_diff(seg0) == 8 {
+                let c = vht_centre(seg1);
+                (160, (c - 80, c + 80))
+            } else {
+                let c = vht_centre(seg0);
+                (80, (c - 40, c + 40))
+            }
+        }
+        Some(2) if is_5g && seg0 != 0 => {
+            let c = vht_centre(seg0);
+            (160, (c - 80, c + 80))
+        }
+        Some(3) => (160, (freq - 10, freq + 10)), // 80+80: two separate blocks; show primary
+        _ if ies.ht_40 && ies.ht_sec_offset == 1 => (40, (freq - 10, freq + 30)),
+        _ if ies.ht_40 && ies.ht_sec_offset == 3 => (40, (freq.saturating_sub(30), freq + 10)),
+        _ => (20, (freq.saturating_sub(10), freq + 10)),
+    }
 }
 
 fn decode_ssid(raw: &[u8]) -> Option<String> {
@@ -377,6 +420,26 @@ mod tests {
         assert_eq!(ap.signal_dbm, Some(-55.0));
         assert_eq!(ap.quality, 75);
         assert_eq!(ap.max_legacy_rate, 54.0);
+    }
+
+    #[test]
+    fn channel_spans() {
+        let mut ies = ie(0, b"x");
+        ies.extend(ie(61, &[6, 0x07, 0, 0, 0])); // primary 6, secondary below, 40 MHz
+        let mut b = bss(ies, 0);
+        b.freq = 2437;
+        let ap = AccessPoint::from_raw(&b);
+        assert_eq!((ap.width_mhz, ap.span_mhz), (40, (2407, 2447)));
+
+        let mut ies = ie(0, b"x");
+        ies.extend(ie(192, &[1, 42, 0, 0, 0])); // VHT 80, centre channel 42
+        let mut b = bss(ies, 0);
+        b.freq = 5180;
+        let ap = AccessPoint::from_raw(&b);
+        assert_eq!((ap.width_mhz, ap.span_mhz), (80, (5170, 5250)));
+
+        let plain = AccessPoint::from_raw(&bss(ie(0, b"x"), 0));
+        assert_eq!(plain.span_mhz, (2427, 2447));
     }
 
     #[test]

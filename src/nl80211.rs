@@ -44,6 +44,7 @@ const NL80211_ATTR_REG_ALPHA2: u16 = 33;
 const NL80211_ATTR_REG_RULES: u16 = 34;
 const NL80211_ATTR_WIPHY_FREQ: u16 = 38;
 const NL80211_ATTR_WIPHY_CHANNEL_TYPE: u16 = 39;
+const NL80211_ATTR_SCAN_FREQUENCIES: u16 = 44;
 const NL80211_ATTR_SCAN_SSIDS: u16 = 45;
 const NL80211_ATTR_BSS: u16 = 47;
 const NL80211_ATTR_SSID: u16 = 52;
@@ -451,14 +452,22 @@ impl Nl80211 {
         Ok(out)
     }
 
-    /// Start an active scan (wildcard SSID). Needs CAP_NET_ADMIN, otherwise
-    /// fails with EPERM. Results land in the cache a few seconds later.
-    pub fn trigger_scan(&mut self, ifindex: u32) -> io::Result<()> {
+    /// Start an active scan (wildcard SSID), on `freqs` only if given (much
+    /// faster). Needs CAP_NET_ADMIN, otherwise fails with EPERM. Results land
+    /// in the cache shortly after.
+    pub fn trigger_scan(&mut self, ifindex: u32, freqs: &[u32]) -> io::Result<()> {
         let mut ssids = Vec::new();
         put_attr(&mut ssids, 1, &[]); // one empty SSID = probe for everything
         let mut attrs = Vec::new();
         put_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
         put_attr(&mut attrs, NL80211_ATTR_SCAN_SSIDS, &ssids);
+        if !freqs.is_empty() {
+            let mut list = Vec::new();
+            for (i, f) in freqs.iter().enumerate() {
+                put_attr(&mut list, i as u16, &f.to_ne_bytes());
+            }
+            put_attr(&mut attrs, NL80211_ATTR_SCAN_FREQUENCIES, &list);
+        }
         self.request(self.family, 0, NL80211_CMD_TRIGGER_SCAN, 0, &attrs)?;
         Ok(())
     }

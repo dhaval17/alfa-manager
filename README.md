@@ -1,8 +1,9 @@
 # Alfa Manager
 
 A small Rust desktop app for the **Alfa AWUS036H** (Realtek RTL8187L, USB `0bda:8187`).
-It lists nearby Wi-Fi access points with their signal quality, keeps a history of every AP heard
-during the session, switches the card between managed, monitor and ad-hoc mode, captures and
+It lists nearby Wi-Fi access points with their signal quality, analyses channels and networks
+(congestion chart, best channel, full AP details, vendors, evil-twin warnings, an AP finder and
+alerts), keeps a history of every AP heard during the session, switches the card between managed, monitor and ad-hoc mode, captures and
 analyses raw frames in monitor mode, and manages TX power, country (regulatory domain), MAC
 address and radio state.
 
@@ -12,8 +13,9 @@ For every BSSID the adapter hears:
 
 | Column    | Meaning |
 |-----------|---------|
-| SSID      | Network name, `<hidden>` for hidden networks; `●` marks the AP you're connected to |
+| SSID      | Network name, `<hidden>` for hidden networks; `●` marks the AP you're connected to; `⚠` / `ℹ` mark possible evil twins (hover for why) |
 | BSSID     | AP MAC address |
+| Vendor    | Maker, from the BSSID's first three bytes (hover for the full registered name) |
 | Ch        | Channel (hover for frequency, band and beacon interval) |
 | Signal    | Received signal in dBm, as reported by the driver |
 | Quality   | 0–100 % bar: −100 dBm = 0 %, −40 dBm = 100 % (same scale as NetworkManager); hover for a rating |
@@ -23,6 +25,54 @@ For every BSSID the adapter hears:
 | Seen      | How long ago the AP was last heard; rows older than 10 s are dimmed |
 
 Click a column header to sort. The filter box matches SSID, BSSID or security.
+**Click a row** (here or in the session history) to open that network's details.
+
+## Analysis
+
+### Channels view
+
+The **Networks | Channels** switch above the list. Channels draws every network as a curve over
+the frequencies it occupies (height = signal), the way Wi-Fi analysers do, so crowded channels
+are obvious. Hover anywhere on it to list the networks at that frequency.
+
+Below the chart, **channel advice** scores 1, 6 and 11 (the non-overlapping 2.4 GHz channels
+your country allows) by how much other networks overlap each one, weighted by their signal.
+Partial overlap counts 1.5x: neighbours on overlapping channels interfere, while networks on the
+very same channel take turns. Select your own network first and tick *Advise for my network* to
+leave it out of the count. Cards with 5 GHz also get the least crowded 5 GHz channels.
+
+### Network details
+
+Clicking a network opens a side panel with:
+
+- its **signal over the session** (a chart; gaps mean it was out of range),
+- everything its beacon advertises, decoded: vendor, channel and width, beacon and DTIM
+  interval, country rules (placeholder codes like `AA` are flagged), legacy and required rates,
+  cipher suites, key management, protected management frames (PMF), WPS details (state, maker,
+  model), connected clients and channel load (BSS Load), 802.11r/k/v roaming support, HT/VHT/HE
+  capabilities and spatial streams, BSS colour, and vendor elements.
+- **Find this AP**: a big live signal meter with a trend arrow (getting closer / further) and
+  optional beeps that speed up as the signal gets stronger. It scans just that AP's channel every
+  2 s (with `setcap`), or asks NetworkManager for a full scan every 2 s.
+- **Watch**: get alerted when it leaves range, comes back, or drops below a signal you choose.
+
+### Evil-twin warnings
+
+When one network name shows up with **weaker security** than other networks of that name (for
+example an open `HomeWiFi` next to the real WPA2 one) it's flagged `⚠`: that's how fake
+"evil twin" hotspots lure devices. Same name and security but a **different maker** gets a softer
+`ℹ`: usually a range extender or mesh unit, but worth a look if you don't own both.
+
+### Alerts
+
+The **Alerts** menu (top right) turns on alerts for possible evil twins (on by default), new
+networks (after the first 30 s, so the usual neighbours don't count) and your watched networks.
+Alerts show in the status bar and the menu's history, and as desktop notifications
+(`notify-send`) unless you switch those off. Bursts are combined into one notification.
+
+Vendor names come from the IEEE registry your system already has
+(`/usr/share/ieee-data/oui.txt`, package `ieee-data`); nothing is downloaded. Randomised and
+"virtual" BSSIDs (a router's extra networks) have no vendor.
 
 ## Session history
 
@@ -65,6 +115,8 @@ cargo build --release
 -i, --iface <NAME>       use this interface instead of auto-detecting the Alfa card
 -l, --list               print the AP list to the terminal (no window), e.g. over SSH
     --card               open the Card settings panel at start
+    --tab <networks|channels>  start on the Networks list or the Channels view
+    --select <BSSID>     open the details of this access point at start
     --screenshot <FILE>  open the window, save a PNG once results are in, then exit
     --screenshot-delay <SECS>  how long to run before that screenshot (default 4)
 ```
@@ -188,6 +240,12 @@ src/
   main.rs      CLI flags, window setup, --list output
   app.rs       egui UI: toolbar, AP table, session history pane, status bar
   card_ui.rs   Card settings side panel (status, TX power, country, MAC, ad-hoc)
+  analysis_ui.rs  Channels view: congestion chart and channel advice
+  details_ui.rs  network detail panel: signal chart, finder, watch, decoded beacon
+  analysis.rs  evil-twin detection and channel scoring
+  ap_details.rs  full decoding of beacon information elements
+  alerts.rs    alert rules, in-app log, desktop notifications
+  oui.rs       vendor lookup from the system's IEEE OUI registry
   monitor_ui.rs  monitor view: capture controls, counters, channel bars, AP/client/probe tables
   monitor.rs   capture session (helper process, pcap recording) and frame statistics
   monitor_helper.rs  the root capture helper: packet socket, channel hopping, injection test

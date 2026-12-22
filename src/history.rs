@@ -152,6 +152,10 @@ impl History {
         self.entries.retain(|(name, _), _| name != iface);
     }
 
+    pub fn entry(&self, iface: &str, bssid: &[u8; 6]) -> Option<&Entry> {
+        self.entries.get(&(iface.to_string(), *bssid))
+    }
+
     pub fn is_paused(&self, iface: &str) -> bool {
         self.paused.contains(iface)
     }

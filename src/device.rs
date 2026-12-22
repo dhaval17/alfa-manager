@@ -122,7 +122,9 @@ impl InterfaceInfo {
     }
 
     pub fn is_alfa_awus036h(&self) -> bool {
-        self.usb_id == Some(RTL8187_USB_ID) && self.mac[..3] == ALFA_OUI
+        // Factory MAC: the current one may have been randomised.
+        let mac = self.perm_mac.unwrap_or(self.mac);
+        self.usb_id == Some(RTL8187_USB_ID) && mac[..3] == ALFA_OUI
     }
 
     pub fn mac_str(&self) -> String {

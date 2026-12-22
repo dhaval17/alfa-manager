@@ -1,10 +1,15 @@
 //! Alfa Manager: a small GUI for an Alfa AWUS036H (RTL8187L) Wi-Fi adapter.
 //! Lists nearby access points with their signal quality.
 
+mod alerts;
+mod analysis;
+mod analysis_ui;
 mod ap;
+mod ap_details;
 mod app;
 mod card;
 mod card_ui;
+mod details_ui;
 mod device;
 mod frames;
 mod history;
@@ -13,6 +18,7 @@ mod monitor_helper;
 mod monitor_ui;
 mod netdev;
 mod nl80211;
+mod oui;
 mod png;
 mod privileged;
 mod scanner;
@@ -34,6 +40,9 @@ OPTIONS:
     -i, --iface <NAME>      Interface to use (default: the Alfa AWUS036H if present)
     -l, --list              Print the access points to the terminal instead of opening a window
         --card              Open the Card settings panel at start
+        --tab <networks|channels>
+                            Start on the Networks list or the Channels view
+        --select <BSSID>    Open the details of this access point at start
         --screenshot <FILE> Open the window, save a PNG of it once results are in, then exit
         --screenshot-delay <SECS>
                             How long to run before taking that screenshot (default 4)
@@ -47,6 +56,8 @@ struct Args {
     screenshot_delay: Duration,
     helper: Option<Vec<String>>,
     card: bool,
+    tab_channels: bool,
+    select: Option<[u8; 6]>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -57,6 +68,8 @@ fn parse_args() -> Result<Args, String> {
         screenshot_delay: Duration::from_secs(4),
         helper: None,
         card: false,
+        tab_channels: false,
+        select: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -69,6 +82,18 @@ fn parse_args() -> Result<Args, String> {
             "-i" | "--iface" => args.iface = Some(it.next().ok_or("--iface needs a name")?),
             "-l" | "--list" => args.list = true,
             "--card" => args.card = true,
+            "--tab" => {
+                args.tab_channels = match it.next().as_deref() {
+                    Some("channels") => true,
+                    Some("networks") => false,
+                    _ => return Err("--tab needs `networks` or `channels`".into()),
+                }
+            }
+            "--select" => {
+                let mac = it.next().ok_or("--select needs a BSSID")?;
+                args.select =
+                    Some(netdev::parse_mac(&mac).ok_or(format!("`{mac}` is not a BSSID"))?);
+            }
             "--screenshot" => {
                 args.screenshot = Some(it.next().ok_or("--screenshot needs a file")?.into())
             }
@@ -112,6 +137,7 @@ fn main() -> ExitCode {
         }
         return privileged::helper_main(helper_args);
     }
+    oui::preload();
     if args.list {
         return list(args.iface);
     }
@@ -129,6 +155,8 @@ fn main() -> ExitCode {
         screenshot: args.screenshot,
         screenshot_delay: args.screenshot_delay,
         card_open: args.card,
+        tab_channels: args.tab_channels,
+        select: args.select,
     };
     let result = eframe::run_native(
         "Alfa Manager",
@@ -177,18 +205,21 @@ fn list(iface: Option<String>) -> ExitCode {
         key(b).total_cmp(&key(a))
     });
     println!(
-        "{:<32} {:<17} {:>3} {:>8} {:>4}  {:<16} {:<10} {:>6}",
-        "SSID", "BSSID", "CH", "SIGNAL", "QUAL", "SECURITY", "STANDARD", "SEEN"
+        "{:<32} {:<17} {:<14} {:>3} {:>8} {:>4}  {:<16} {:<10} {:>6}",
+        "SSID", "BSSID", "VENDOR", "CH", "SIGNAL", "QUAL", "SECURITY", "STANDARD", "SEEN"
     );
+    let twins = analysis::twin_flags(&aps);
     for a in &aps {
         let mut sec = a.security.clone();
         if a.wps {
             sec.push_str(" +WPS");
         }
+        let vendor = oui::vendor(&a.bssid).map(oui::short).unwrap_or_default();
         println!(
-            "{:<32} {:<17} {:>3} {:>8} {:>3}%  {:<16} {:<10} {:>5.1}s{}",
+            "{:<32} {:<17} {:<14} {:>3} {:>8} {:>3}%  {:<16} {:<10} {:>5.1}s{}",
             truncate(a.ssid_display(), 32),
             a.bssid_str(),
+            truncate(&vendor, 14),
             a.channel.map(|c| c.to_string()).unwrap_or_default(),
             a.signal_dbm
                 .map(|d| format!("{d:.0} dBm"))
@@ -201,6 +232,13 @@ fn list(iface: Option<String>) -> ExitCode {
         );
     }
     println!("\n{} BSSIDs", aps.len());
+    for (bssid, t) in &twins {
+        let tag = match t.level {
+            analysis::TwinLevel::Warn => "WARNING",
+            analysis::TwinLevel::Note => "note",
+        };
+        println!("{tag} {}: {}", ap::format_mac(bssid), t.reason);
+    }
     ExitCode::SUCCESS
 }
 

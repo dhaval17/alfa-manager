@@ -24,7 +24,12 @@ pub enum Command {
     /// Change the card: mode, TX power, country, MAC, ad-hoc, rfkill.
     /// May show a password prompt.
     Card(Action),
+    /// "Find this AP": scan often, on this channel (MHz) only if possible.
+    Focus(Option<u32>),
 }
+
+/// Scan interval while finding an AP.
+const FOCUS_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -101,6 +106,7 @@ pub fn spawn(
                 pending_action: None,
                 card_status: None,
                 caps_by_phy: HashMap::new(),
+                focus: None,
             }
             .run(cmd_rx, snap_tx, on_update)
         })
@@ -123,6 +129,7 @@ struct Worker {
     /// Supported modes and channels per phy. Asked once per phy, and again
     /// after a country change (which can enable or disable channels).
     caps_by_phy: HashMap<u32, WiphyCaps>,
+    focus: Option<u32>,
 }
 
 impl Worker {
@@ -156,6 +163,12 @@ impl Worker {
             Command::ScanNow => self.scan_requested = true,
             Command::SetAutoScan(interval) => self.auto_scan = interval,
             Command::Card(action) => self.pending_action = Some(action),
+            Command::Focus(freq) => {
+                if freq.is_some() && self.focus != freq {
+                    self.scan_requested = true;
+                }
+                self.focus = freq;
+            }
         }
     }
 
@@ -231,7 +244,12 @@ impl Worker {
             return snap;
         }
 
-        let due = match (self.auto_scan, self.last_scan) {
+        let interval = if self.focus.is_some() {
+            Some(FOCUS_INTERVAL)
+        } else {
+            self.auto_scan
+        };
+        let due = match (interval, self.last_scan) {
             (Some(every), Some(last)) => last.elapsed() >= every,
             (Some(_), None) => true,
             (None, _) => false,
@@ -239,7 +257,8 @@ impl Worker {
         if self.scan_requested || due {
             self.scan_requested = false;
             self.last_scan = Some(Instant::now());
-            self.scan = Some(request_scan(nl, &iface));
+            let freqs: Vec<u32> = self.focus.into_iter().collect();
+            self.scan = Some(request_scan(nl, &iface, &freqs));
         }
         snap.scan = self.scan.clone();
 
@@ -254,15 +273,16 @@ impl Worker {
     }
 }
 
-fn request_scan(nl: &mut Nl80211, iface: &InterfaceInfo) -> Status {
+fn request_scan(nl: &mut Nl80211, iface: &InterfaceInfo, freqs: &[u32]) -> Status {
     if iface.mode != IfType::Station {
         return Status::new(
             Level::Warn,
             format!("{} isn't in managed mode, so it can't scan", iface.name),
         );
     }
-    match nl.trigger_scan(iface.ifindex) {
-        Ok(()) => Status::new(Level::Info, "Active scan started (nl80211)"),
+    match nl.trigger_scan(iface.ifindex, freqs) {
+        Ok(()) if freqs.is_empty() => Status::new(Level::Info, "Active scan started (nl80211)"),
+        Ok(()) => Status::new(Level::Info, "Scanning one channel (finding an AP)"),
         Err(e) => match e.raw_os_error() {
             Some(libc::EBUSY) => Status::new(Level::Info, "A scan is already running"),
             Some(libc::EPERM) | Some(libc::EACCES) => nm_rescan(&iface.name),
