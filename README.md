@@ -3,10 +3,45 @@
 A small Rust desktop app for the **Alfa AWUS036H** (Realtek RTL8187L, USB `0bda:8187`).
 It lists nearby Wi-Fi access points with their signal quality, analyses channels and networks
 (congestion chart, best channel, full AP details, vendors, evil-twin warnings, an AP finder and
-alerts), keeps a history of every AP heard during the session, switches the card between managed, monitor and ad-hoc mode, captures and
-analyses raw frames in monitor mode, hosts an open **soft AP** with internet sharing and a device
-monitor, and manages TX power, country (regulatory domain), MAC
-address and radio state.
+alerts), keeps a history of every AP heard, switches the card between managed, monitor and
+ad-hoc mode, captures and analyses raw frames in monitor mode, hosts an open **soft AP** with
+internet sharing, approval, a device monitor and a website log, and manages TX power, country
+(regulatory domain), MAC address and radio state.
+
+> [!WARNING]
+> **Built and tested with one card only: the Alfa AWUS036H** (RTL8187L chipset, in-kernel
+> `rtl8187` driver). Alfa sells many other models with different chipsets and drivers, and this
+> app **may not work, or may only partly work, with other Alfa cards**. The soft AP refuses to
+> run on cards with any other driver. See [Tested hardware](#tested-hardware) and the
+> [Disclaimer](#disclaimer) before using it.
+
+## Tested hardware
+
+The app was developed and tested on this setup:
+
+| | |
+|---|---|
+| Card | **Alfa AWUS036H**: Realtek RTL8187L, USB ID `0bda:8187`, 2.4 GHz 802.11b/g |
+| Driver | `rtl8187`, the driver built into the Linux kernel (no extra driver installed) |
+| System | Ubuntu 26.04, Linux 7.0, Wayland desktop, NetworkManager, `ufw` firewall enabled |
+| Soft AP clients | An Android phone and an iPhone: joining, approval, internet sharing and the website log |
+
+Confirmed on that card: scanning and the network views, switching between managed and monitor
+mode, country and MAC address changes, and the soft AP (which runs in monitor mode) with both
+phones. The network list, Channels and Stats views were also run with a second, non-Alfa USB
+adapter (TP-Link, `rtw88_8822bu` driver) in managed mode.
+
+**Other Alfa cards** (and other Wi-Fi cards) are **untested**. What to expect, roughly:
+
+| Part of the app | On other cards |
+|-----------------|----------------|
+| Network list, Channels, Stats, history, exports | Uses the standard Linux Wi-Fi interface (nl80211), so it should work with most cards whose driver can scan, but it isn't guaranteed |
+| Mode switching, card settings, monitor capture | Depends on what the card's driver supports (monitor mode, MAC changes, TX power, country rules); features the driver lacks are greyed out or fail with an error |
+| Soft AP | **AWUS036H (`rtl8187` driver) only.** It relies on how this chip and driver behave in monitor mode, and the app refuses to start it on cards with any other driver. For cards whose drivers support AP mode, use `hostapd` or NetworkManager's hotspot instead |
+| Out-of-tree drivers | Drivers installed separately (DKMS, vendor drivers) may behave differently from in-kernel ones; untested |
+
+Even another AWUS036H can differ (hardware revisions, clones, a different kernel), so treat the
+list above as what was seen on one setup, not a promise.
 
 ## What it shows
 
@@ -519,3 +554,28 @@ src/
 ```bash
 cargo test
 ```
+
+## Disclaimer
+
+- **Not affiliated with ALFA Network.** This is an independent project; it isn't made, endorsed
+  or supported by ALFA Network Inc. "Alfa" and the model names are trademarks of their owners and
+  are used only to say which hardware the app was built for.
+- **No warranty.** The app is provided as is, without warranty of any kind, and you use it at
+  your own risk. It was tested with one card on one system (see
+  [Tested hardware](#tested-hardware)) and **may not work with other Alfa cards** or other
+  Wi-Fi hardware.
+- **It changes your system when you ask it to** (after the password prompt, unless you granted
+  capabilities): it switches the card's mode and MAC address, sets the Wi-Fi country, tells
+  NetworkManager to stop or resume managing the card, and for the soft AP creates a network
+  interface, starts `dnsmasq`, adds firewall rules and turns on IP forwarding. It's built to undo these changes, but a crash, a power cut or an
+  unplugged card can leave some behind; a reboot resets most of them, and the sections above
+  show how to undo the rest by hand. Pick the right card: switching the card that carries your
+  internet connection disconnects it.
+- **Use it lawfully.** Capturing Wi-Fi traffic, transmitting test frames, running an open access
+  point and logging which websites devices visit are restricted or illegal in many places
+  without permission. Use these features only on networks and devices you own or have explicit
+  permission to test or monitor. Set your real country so the card stays within the channels and
+  transmit power allowed where you are.
+- **Privacy of others.** The soft AP is an open, unencrypted network and its website log shows
+  the names of sites people visit. Tell people using it that it's monitored, and delete exports
+  and troubleshooting captures you no longer need.
