@@ -1,0 +1,181 @@
+//! Wireless interface details: nl80211 data plus what sysfs knows about the
+//! hardware (driver, USB ids), so the Alfa card can be recognised.
+
+use std::fs;
+use std::path::Path;
+
+use crate::ap::format_mac;
+use crate::nl80211::{IfType, Interface};
+
+/// USB id of the RTL8187L chip used by the Alfa AWUS036H.
+const RTL8187_USB_ID: (u16, u16) = (0x0bda, 0x8187);
+/// MAC prefix (OUI) registered to ALFA, Inc.
+const ALFA_OUI: [u8; 3] = [0x00, 0xc0, 0xca];
+
+#[derive(Clone, Debug)]
+pub struct InterfaceInfo {
+    pub name: String,
+    pub ifindex: u32,
+    pub phy: u32,
+    pub mac: [u8; 6],
+    pub mode: IfType,
+    pub freq: Option<u32>,
+    pub txpower_dbm: Option<f32>,
+    pub driver: Option<String>,
+    pub usb_id: Option<(u16, u16)>,
+    pub product: Option<String>,
+    /// "up", "down", "dormant", ... from /sys/class/net/<if>/operstate
+    pub operstate: String,
+    /// IFF_UP: the admin state, which is what matters for scanning.
+    pub admin_up: bool,
+    /// Modes the hardware supports (empty if unknown). Filled in by the scanner.
+    pub supported_modes: Vec<IfType>,
+}
+
+impl InterfaceInfo {
+    pub fn from_nl(iface: &Interface) -> Self {
+        let net = Path::new("/sys/class/net").join(&iface.name);
+        let driver = fs::read_link(net.join("device/driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+
+        // For USB adapters, device/ is the USB interface (e.g. 1-1:1.0);
+        // its parent is the USB device with idVendor/idProduct.
+        let usb_dev = fs::canonicalize(net.join("device"))
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let read_hex = |file: &str| {
+            let dir = usb_dev.as_ref()?;
+            let s = fs::read_to_string(dir.join(file)).ok()?;
+            u16::from_str_radix(s.trim(), 16).ok()
+        };
+        let usb_id = read_hex("idVendor").zip(read_hex("idProduct"));
+        let product = usb_dev
+            .as_ref()
+            .and_then(|d| fs::read_to_string(d.join("product")).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let operstate = fs::read_to_string(net.join("operstate"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".into());
+        let admin_up = fs::read_to_string(net.join("flags"))
+            .ok()
+            .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+            .is_some_and(|flags| flags & 0x1 != 0);
+
+        Self {
+            name: iface.name.clone(),
+            ifindex: iface.ifindex,
+            phy: iface.wiphy,
+            mac: iface.mac,
+            mode: iface.iftype,
+            freq: iface.freq,
+            txpower_dbm: iface.txpower_mbm.map(|m| m as f32 / 100.0),
+            driver,
+            usb_id,
+            product,
+            operstate,
+            admin_up,
+            supported_modes: Vec::new(),
+        }
+    }
+
+    /// Whether the hardware can do `mode` (true when unknown, so we still try).
+    pub fn supports(&self, mode: IfType) -> bool {
+        self.supported_modes.is_empty() || self.supported_modes.contains(&mode)
+    }
+
+    pub fn supported_modes_str(&self) -> String {
+        self.supported_modes
+            .iter()
+            .filter(|m| !matches!(m, IfType::Other(_)))
+            .map(|m| m.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn is_rtl8187(&self) -> bool {
+        self.driver.as_deref() == Some("rtl8187") || self.usb_id == Some(RTL8187_USB_ID)
+    }
+
+    pub fn is_alfa_awus036h(&self) -> bool {
+        self.usb_id == Some(RTL8187_USB_ID) && self.mac[..3] == ALFA_OUI
+    }
+
+    pub fn mac_str(&self) -> String {
+        format_mac(&self.mac)
+    }
+
+    /// Short name for the interface picker.
+    pub fn label(&self) -> String {
+        let hw = if self.is_alfa_awus036h() {
+            "Alfa AWUS036H".to_string()
+        } else {
+            self.driver
+                .clone()
+                .unwrap_or_else(|| "unknown driver".into())
+        };
+        format!("{}  ({hw})", self.name)
+    }
+
+    /// One-line hardware/state summary.
+    pub fn details(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(d) = &self.driver {
+            parts.push(format!("driver {d}"));
+        }
+        if let Some((v, p)) = self.usb_id {
+            match &self.product {
+                Some(name) => parts.push(format!("USB {v:04x}:{p:04x} {name}")),
+                None => parts.push(format!("USB {v:04x}:{p:04x}")),
+            }
+        }
+        parts.push(format!("MAC {}", self.mac_str()));
+        parts.push(format!("phy#{}", self.phy));
+        parts.push(format!("mode {}", self.mode.as_str()));
+        let modes = self.supported_modes_str();
+        if !modes.is_empty() {
+            parts.push(format!("supports {modes}"));
+        }
+        if let Some(ch) = self.freq.and_then(crate::ap::channel_from_freq) {
+            parts.push(format!("channel {ch}"));
+        }
+        if let Some(tx) = self.txpower_dbm {
+            parts.push(format!("TX {tx:.0} dBm"));
+        }
+        parts.push(self.link_state().to_string());
+        parts.join("  ·  ")
+    }
+
+    /// Associated with a network right now (switching mode would drop it).
+    pub fn is_connected(&self) -> bool {
+        self.admin_up && self.mode != IfType::Monitor && self.operstate == "up"
+    }
+
+    /// Wi-Fi reports operstate "down" whenever it isn't associated, even with
+    /// the radio up and scanning, so combine it with the admin (IFF_UP) flag.
+    pub fn link_state(&self) -> &str {
+        if !self.admin_up {
+            return "interface down";
+        }
+        if self.mode == IfType::Monitor {
+            return "up";
+        }
+        match self.operstate.as_str() {
+            "up" => "connected",
+            "dormant" => "connecting",
+            "down" | "lowerlayerdown" => "up, not connected",
+            other => other,
+        }
+    }
+}
+
+/// Default choice: the Alfa card, else any RTL8187, else the first interface.
+pub fn pick_default(ifaces: &[InterfaceInfo]) -> Option<&InterfaceInfo> {
+    ifaces
+        .iter()
+        .find(|i| i.is_alfa_awus036h())
+        .or_else(|| ifaces.iter().find(|i| i.is_rtl8187()))
+        .or_else(|| ifaces.first())
+}

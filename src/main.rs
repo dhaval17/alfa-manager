@@ -1,0 +1,189 @@
+//! Alfa Manager: a small GUI for an Alfa AWUS036H (RTL8187L) Wi-Fi adapter.
+//! Lists nearby access points with their signal quality.
+
+mod ap;
+mod app;
+mod device;
+mod history;
+mod mode;
+mod nl80211;
+mod png;
+mod scanner;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
+
+use eframe::egui;
+
+const USAGE: &str = "\
+alfa-manager: list nearby Wi-Fi access points and their signal quality
+
+USAGE:
+    alfa-manager [OPTIONS]
+
+OPTIONS:
+    -i, --iface <NAME>      Interface to use (default: the Alfa AWUS036H if present)
+    -l, --list              Print the access points to the terminal instead of opening a window
+        --screenshot <FILE> Open the window, save a PNG of it once results are in, then exit
+        --screenshot-delay <SECS>
+                            How long to run before taking that screenshot (default 4)
+    -h, --help              Show this help
+";
+
+struct Args {
+    iface: Option<String>,
+    list: bool,
+    screenshot: Option<PathBuf>,
+    screenshot_delay: Duration,
+    set_mode: Option<(String, String)>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        iface: None,
+        list: false,
+        screenshot: None,
+        screenshot_delay: Duration::from_secs(4),
+        set_mode: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            // Internal: the privileged mode switch, run through pkexec.
+            "--set-mode" => {
+                let iface = it.next().ok_or("--set-mode needs an interface")?;
+                let mode = it.next().ok_or("--set-mode needs a mode")?;
+                args.set_mode = Some((iface, mode));
+            }
+            "-i" | "--iface" => args.iface = Some(it.next().ok_or("--iface needs a name")?),
+            "-l" | "--list" => args.list = true,
+            "--screenshot" => {
+                args.screenshot = Some(it.next().ok_or("--screenshot needs a file")?.into())
+            }
+            "--screenshot-delay" => {
+                let secs = it.next().ok_or("--screenshot-delay needs seconds")?;
+                let secs: u64 = secs
+                    .parse()
+                    .map_err(|_| format!("--screenshot-delay: `{secs}` is not a number"))?;
+                args.screenshot_delay = Duration::from_secs(secs);
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
+        }
+    }
+    Ok(args)
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some((iface, mode)) = &args.set_mode {
+        return mode::helper_main(iface, mode);
+    }
+    if args.list {
+        return list(args.iface);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Alfa Manager")
+            .with_app_id("alfa-manager")
+            .with_inner_size([1180.0, 800.0])
+            .with_min_inner_size([760.0, 480.0]),
+        ..Default::default()
+    };
+    let opts = app::Options {
+        iface: args.iface,
+        screenshot: args.screenshot,
+        screenshot_delay: args.screenshot_delay,
+    };
+    let result = eframe::run_native(
+        "Alfa Manager",
+        options,
+        Box::new(|cc| Ok(Box::new(app::AlfaApp::new(cc, opts)))),
+    );
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("alfa-manager: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--list`: request one scan, wait for it, print a table.
+fn list(iface: Option<String>) -> ExitCode {
+    let handle = scanner::spawn(iface, None, || {});
+    // The worker scans once on start; give the radio time to sweep 2.4 GHz.
+    let mut snap = scanner::Snapshot::default();
+    for _ in 0..6 {
+        thread::sleep(Duration::from_secs(1));
+        while let Ok(s) = handle.snapshots.try_recv() {
+            snap = s;
+        }
+    }
+
+    if let Some(err) = &snap.error {
+        eprintln!("{err}");
+        return ExitCode::FAILURE;
+    }
+    if let Some(iface) = snap.selected_iface() {
+        println!("{}  ·  {}", iface.label(), iface.details());
+    }
+    if let Some(scan) = &snap.scan {
+        println!("{}", scan.text);
+    }
+    println!();
+
+    let mut aps = snap.aps;
+    aps.sort_by(|a, b| {
+        let key = |x: &ap::AccessPoint| x.signal_dbm.unwrap_or(f32::MIN);
+        key(b).total_cmp(&key(a))
+    });
+    println!(
+        "{:<32} {:<17} {:>3} {:>8} {:>4}  {:<16} {:<10} {:>6}",
+        "SSID", "BSSID", "CH", "SIGNAL", "QUAL", "SECURITY", "STANDARD", "SEEN"
+    );
+    for a in &aps {
+        let mut sec = a.security.clone();
+        if a.wps {
+            sec.push_str(" +WPS");
+        }
+        println!(
+            "{:<32} {:<17} {:>3} {:>8} {:>3}%  {:<16} {:<10} {:>5.1}s{}",
+            truncate(a.ssid_display(), 32),
+            a.bssid_str(),
+            a.channel.map(|c| c.to_string()).unwrap_or_default(),
+            a.signal_dbm
+                .map(|d| format!("{d:.0} dBm"))
+                .unwrap_or_else(|| "n/a".into()),
+            a.quality,
+            sec,
+            a.standards,
+            a.seen_ms_ago.unwrap_or(0) as f32 / 1000.0,
+            if a.associated { "  (connected)" } else { "" },
+        );
+    }
+    println!("\n{} BSSIDs", aps.len());
+    ExitCode::SUCCESS
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max - 1).collect();
+        t.push('…');
+        t
+    }
+}

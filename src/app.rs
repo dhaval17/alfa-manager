@@ -1,0 +1,1002 @@
+//! The egui window: interface picker, scan controls and the AP table.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Layout, Pos2, RichText, Sense, Stroke, Ui,
+    ViewportCommand, pos2, vec2,
+};
+use egui_extras::{Column, TableBuilder};
+
+use crate::ap::{self, AccessPoint, SecLevel};
+use crate::device::InterfaceInfo;
+use crate::history::{self, Entry, History};
+use crate::nl80211::IfType;
+use crate::scanner::{self, Command, Level, Snapshot};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortKey {
+    Ssid,
+    Bssid,
+    Channel,
+    Signal,
+    Quality,
+    Security,
+    Standard,
+    Seen,
+}
+
+const COLUMNS: [(&str, Option<SortKey>); 9] = [
+    ("SSID", Some(SortKey::Ssid)),
+    ("BSSID", Some(SortKey::Bssid)),
+    ("Ch", Some(SortKey::Channel)),
+    ("Signal", Some(SortKey::Signal)),
+    ("Quality", Some(SortKey::Quality)),
+    ("Security", Some(SortKey::Security)),
+    ("Standard", Some(SortKey::Standard)),
+    ("Width", None),
+    ("Seen", Some(SortKey::Seen)),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistSort {
+    Status,
+    Ssid,
+    Bssid,
+    Channel,
+    Security,
+    Best,
+    Last,
+    FirstSeen,
+    LastSeen,
+}
+
+const HIST_COLUMNS: [(&str, Option<HistSort>); 10] = [
+    ("Status", Some(HistSort::Status)),
+    ("SSID", Some(HistSort::Ssid)),
+    ("BSSID", Some(HistSort::Bssid)),
+    ("Ch", Some(HistSort::Channel)),
+    ("Security", Some(HistSort::Security)),
+    ("Best", Some(HistSort::Best)),
+    ("Last", Some(HistSort::Last)),
+    ("Signal over session", None),
+    ("First seen", Some(HistSort::FirstSeen)),
+    ("Last seen", Some(HistSort::LastSeen)),
+];
+
+/// Entries the kernel has not heard from for this long are shown dimmed.
+const STALE_MS: u32 = 10_000;
+
+pub struct Options {
+    pub iface: Option<String>,
+    pub screenshot: Option<PathBuf>,
+    pub screenshot_delay: Duration,
+}
+
+pub struct AlfaApp {
+    scanner: scanner::Handle,
+    snap: Snapshot,
+    filter: String,
+    show_hidden: bool,
+    auto_scan: bool,
+    interval_s: u32,
+    sort: SortKey,
+    sort_desc: bool,
+    history: History,
+    history_open: bool,
+    history_gone_only: bool,
+    hsort: HistSort,
+    hsort_desc: bool,
+    /// Mode switch in flight: target mode and when it was requested.
+    mode_pending: Option<(IfType, Instant)>,
+    /// Waiting for the user to confirm switching a connected interface.
+    confirm_mode: Option<ConfirmMode>,
+    shot: Option<Screenshot>,
+}
+
+struct ConfirmMode {
+    iface: String,
+    mode: IfType,
+    network: Option<String>,
+}
+
+/// `--screenshot FILE`: save a PNG of the window once data is in, then quit.
+struct Screenshot {
+    path: PathBuf,
+    started: Instant,
+    delay: Duration,
+    /// 0 waiting, 1 requested, 2 saved
+    state: Arc<AtomicU8>,
+}
+
+impl AlfaApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Self {
+        let interval_s = 10;
+        let ctx = cc.egui_ctx.clone();
+        let scanner = scanner::spawn(
+            opts.iface,
+            Some(Duration::from_secs(interval_s.into())),
+            move || ctx.request_repaint(),
+        );
+        Self {
+            scanner,
+            snap: Snapshot::default(),
+            filter: String::new(),
+            show_hidden: true,
+            auto_scan: true,
+            interval_s,
+            sort: SortKey::Signal,
+            sort_desc: true,
+            history: History::default(),
+            history_open: true,
+            history_gone_only: true,
+            hsort: HistSort::LastSeen,
+            hsort_desc: true,
+            mode_pending: None,
+            confirm_mode: None,
+            shot: opts.screenshot.map(|path| Screenshot {
+                path,
+                started: Instant::now(),
+                delay: opts.screenshot_delay,
+                state: Arc::new(AtomicU8::new(0)),
+            }),
+        }
+    }
+
+    fn send(&self, cmd: Command) {
+        let _ = self.scanner.commands.send(cmd);
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("Alfa Manager").strong());
+            ui.separator();
+
+            ui.label("Interface");
+            let current = self
+                .snap
+                .selected_iface()
+                .map(|i| i.label())
+                .unwrap_or_else(|| "none".into());
+            let mut chosen = None;
+            egui::ComboBox::from_id_salt("iface")
+                .selected_text(current)
+                .width(300.0)
+                .show_ui(ui, |ui| {
+                    for iface in &self.snap.interfaces {
+                        let selected = self.snap.selected.as_ref() == Some(&iface.name);
+                        if ui.selectable_label(selected, iface.label()).clicked() && !selected {
+                            chosen = Some(iface.name.clone());
+                        }
+                    }
+                });
+            if let Some(name) = chosen {
+                self.snap.aps.clear();
+                self.send(Command::SelectInterface(name));
+            }
+
+            let iface = self.snap.selected_iface().cloned();
+            let monitor = iface.as_ref().is_some_and(|i| i.mode == IfType::Monitor);
+            let scan = ui
+                .add_enabled(!monitor, egui::Button::new("Scan now"))
+                .on_disabled_hover_text("Scanning needs managed mode");
+            if scan.clicked() {
+                self.send(Command::ScanNow);
+            }
+            let toggled = ui
+                .checkbox(&mut self.auto_scan, "Auto-scan every")
+                .changed();
+            let retimed = ui
+                .add(
+                    egui::DragValue::new(&mut self.interval_s)
+                        .range(5..=300)
+                        .suffix(" s"),
+                )
+                .changed();
+            if toggled || retimed {
+                let interval = self
+                    .auto_scan
+                    .then(|| Duration::from_secs(self.interval_s.into()));
+                self.send(Command::SetAutoScan(interval));
+            }
+
+            if let Some(iface) = &iface {
+                ui.separator();
+                self.mode_buttons(ui, iface);
+            }
+        });
+
+        if let Some(iface) = self.snap.selected_iface() {
+            ui.label(RichText::new(iface.details()).small().weak());
+        }
+
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text("Filter by SSID, BSSID or security")
+                    .desired_width(260.0),
+            );
+            if !self.filter.is_empty() && ui.small_button("✕").clicked() {
+                self.filter.clear();
+            }
+            ui.checkbox(&mut self.show_hidden, "Show hidden networks");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let total = self.snap.aps.len();
+                let hidden = self.snap.aps.iter().filter(|a| a.ssid.is_none()).count();
+                ui.label(format!("{total} BSSIDs  ·  {hidden} hidden"));
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    /// Managed | Monitor toggle for the selected interface.
+    fn mode_buttons(&mut self, ui: &mut Ui, iface: &InterfaceInfo) {
+        const MODES: [(IfType, &str, &str); 2] = [
+            (
+                IfType::Station,
+                "Managed",
+                "Normal Wi-Fi client mode, needed to list access points.\n\
+                 Hands the card back to NetworkManager.",
+            ),
+            (
+                IfType::Monitor,
+                "Monitor",
+                "Passively capture raw 802.11 frames (Wireshark, tcpdump, airodump-ng).\n\
+                 Disconnects the card and takes it away from NetworkManager.\n\
+                 Asks for your password unless the app has CAP_NET_ADMIN.",
+            ),
+        ];
+        ui.label("Mode");
+        let busy = self.mode_pending.is_some();
+        for (mode, label, tip) in MODES {
+            let current = iface.mode == mode;
+            let supported = iface.supports(mode);
+            let resp = ui
+                .add_enabled_ui(!busy && supported, |ui| ui.selectable_label(current, label))
+                .inner;
+            let resp = if supported {
+                resp.on_hover_text(tip)
+            } else {
+                resp.on_disabled_hover_text(format!(
+                    "{} doesn't support {} mode",
+                    iface.name,
+                    mode.as_str()
+                ))
+            };
+            if resp.clicked() && !current {
+                self.request_mode(iface, mode);
+            }
+        }
+        if busy {
+            ui.spinner();
+        }
+    }
+
+    fn request_mode(&mut self, iface: &InterfaceInfo, mode: IfType) {
+        if iface.is_connected() {
+            let network = self
+                .snap
+                .aps
+                .iter()
+                .find(|a| a.associated)
+                .map(|a| a.ssid_display().to_string());
+            self.confirm_mode = Some(ConfirmMode {
+                iface: iface.name.clone(),
+                mode,
+                network,
+            });
+        } else {
+            self.start_mode_switch(iface.name.clone(), mode);
+        }
+    }
+
+    fn start_mode_switch(&mut self, iface: String, mode: IfType) {
+        self.mode_pending = Some((mode, Instant::now()));
+        self.send(Command::SetMode { iface, mode });
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.confirm_mode else { return };
+        let (iface, mode, network) = (c.iface.clone(), c.mode, c.network.clone());
+        let resp = egui::Modal::new(egui::Id::unique("confirm_mode")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading(format!("Switch {iface} to {} mode?", mode.as_str()));
+            ui.add_space(8.0);
+            let to = network.map(|n| format!(" to \"{n}\"")).unwrap_or_default();
+            ui.label(format!(
+                "{iface} is connected{to}. Switching it will disconnect it; \
+                 if this is your internet connection, you'll lose it until you switch back."
+            ));
+            ui.add_space(12.0);
+            let mut choice = None;
+            ui.horizontal(|ui| {
+                if ui.button(format!("Switch to {}", mode.as_str())).clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(false);
+                }
+            });
+            choice
+        });
+        match resp.inner {
+            Some(true) => {
+                self.confirm_mode = None;
+                self.start_mode_switch(iface, mode);
+            }
+            Some(false) => self.confirm_mode = None,
+            None if resp.should_close() => self.confirm_mode = None,
+            None => {}
+        }
+    }
+
+    fn status_bar(&self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if let Some((mode, _)) = self.mode_pending {
+                ui.spinner();
+                ui.label(format!(
+                    "Switching to {} mode... approve the password prompt if one appears",
+                    mode.as_str()
+                ));
+            } else if let Some(st) = [self.snap.scan.as_ref(), self.snap.mode.as_ref()]
+                .into_iter()
+                .flatten()
+                .max_by_key(|s| s.at)
+            {
+                // Whichever happened last: a scan request or a mode switch.
+                let color = level_color(ui, st.level);
+                ui.label(RichText::new(&st.text).color(color));
+                ui.label(RichText::new(format!("({} ago)", ago(st.at.elapsed()))).weak());
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(t) = self.snap.refreshed {
+                    ui.label(
+                        RichText::new(format!("List refreshed {} ago", ago(t.elapsed()))).weak(),
+                    );
+                }
+            });
+        });
+    }
+
+    /// The toolbar's filter box and hidden-network toggle; applies to both tables.
+    fn passes_filter(&self, a: &AccessPoint, needle: &str) -> bool {
+        (self.show_hidden || a.ssid.is_some())
+            && (needle.is_empty()
+                || a.ssid_display().to_lowercase().contains(needle)
+                || a.bssid_str().contains(needle)
+                || a.security.to_lowercase().contains(needle))
+    }
+
+    fn visible_rows(&self) -> Vec<&AccessPoint> {
+        let needle = self.filter.trim().to_lowercase();
+        let mut rows: Vec<&AccessPoint> = self
+            .snap
+            .aps
+            .iter()
+            .filter(|a| self.passes_filter(a, &needle))
+            .collect();
+
+        let dbm = |a: &AccessPoint| a.signal_dbm.unwrap_or(f32::MIN);
+        rows.sort_by(|a, b| {
+            let ord = match self.sort {
+                SortKey::Ssid => a
+                    .ssid_display()
+                    .to_lowercase()
+                    .cmp(&b.ssid_display().to_lowercase()),
+                SortKey::Bssid => a.bssid.cmp(&b.bssid),
+                SortKey::Channel => a.channel.cmp(&b.channel),
+                SortKey::Signal => dbm(a).total_cmp(&dbm(b)),
+                SortKey::Quality => a.quality.cmp(&b.quality),
+                SortKey::Security => a.sec_level.cmp(&b.sec_level),
+                SortKey::Standard => a.generation.cmp(&b.generation),
+                SortKey::Seen => a.seen_ms_ago.cmp(&b.seen_ms_ago),
+            };
+            // Ties: strongest first, so equal groups stay readable.
+            let ord = if self.sort_desc { ord.reverse() } else { ord };
+            ord.then_with(|| dbm(b).total_cmp(&dbm(a)))
+        });
+        rows
+    }
+
+    fn table(&mut self, ui: &mut Ui) {
+        if let Some(err) = &self.snap.error {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(err).color(ui.visuals().error_fg_color));
+            });
+            return;
+        }
+        if let Some(iface) = self.snap.selected_iface()
+            && iface.mode == IfType::Monitor
+        {
+            monitor_notice(ui, iface);
+            return;
+        }
+        if self.snap.refreshed.is_none() {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.spinner();
+                ui.label("Reading scan results...");
+            });
+            return;
+        }
+
+        let (mut sort, mut sort_desc) = (self.sort, self.sort_desc);
+        let rows = self.visible_rows();
+        let weak = ui.visuals().weak_text_color();
+        let ok_green = Color32::from_rgb(0x3c, 0xb3, 0x71);
+
+        TableBuilder::new(ui)
+            .id_salt("current")
+            .striped(true)
+            .resizable(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::initial(220.0).at_least(100.0).clip(true))
+            .column(Column::initial(135.0))
+            .column(Column::initial(36.0))
+            .column(Column::initial(72.0))
+            .column(Column::initial(150.0))
+            .column(Column::initial(150.0).clip(true))
+            .column(Column::initial(80.0))
+            .column(Column::initial(60.0))
+            .column(Column::remainder().at_least(50.0))
+            .header(24.0, |mut header| {
+                for (title, key) in COLUMNS {
+                    header.col(|ui| {
+                        // Strongest / most secure / newest standard first by default.
+                        sort_header(ui, title, key, &mut sort, &mut sort_desc, |k| {
+                            matches!(
+                                k,
+                                SortKey::Signal
+                                    | SortKey::Quality
+                                    | SortKey::Security
+                                    | SortKey::Standard
+                            )
+                        });
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, rows.len(), |mut row| {
+                    let ap = rows[row.index()];
+                    let stale = ap.seen_ms_ago.is_some_and(|ms| ms > STALE_MS);
+                    let text = |s: String| {
+                        let t = RichText::new(s);
+                        if stale { t.color(weak) } else { t }
+                    };
+
+                    row.col(|ui| {
+                        if ap.associated {
+                            ui.label(RichText::new("●").color(ok_green))
+                                .on_hover_text("Connected");
+                        }
+                        let name = match &ap.ssid {
+                            Some(s) => text(s.clone()),
+                            None => RichText::new("<hidden>").italics().color(weak),
+                        };
+                        let name = if ap.associated { name.strong() } else { name };
+                        ui.label(name);
+                    });
+                    row.col(|ui| {
+                        ui.label(text(ap.bssid_str()).monospace());
+                    });
+                    row.col(|ui| {
+                        let ch = ap.channel.map(|c| c.to_string()).unwrap_or_default();
+                        ui.label(text(ch)).on_hover_text(format!(
+                            "{} MHz ({})  ·  beacon every {} TU",
+                            ap.freq,
+                            ap::band_label(ap.freq),
+                            ap.beacon_interval
+                        ));
+                    });
+                    row.col(|ui| match ap.signal_dbm {
+                        Some(dbm) => {
+                            ui.label(text(format!("{dbm:.0} dBm")).monospace());
+                        }
+                        None => {
+                            ui.label(text("n/a".into()));
+                        }
+                    });
+                    row.col(|ui| {
+                        quality_bar(ui, ap, stale);
+                    });
+                    row.col(|ui| {
+                        let color = if stale {
+                            weak
+                        } else {
+                            security_color(ap.sec_level)
+                        };
+                        ui.label(RichText::new(&ap.security).color(color));
+                        if ap.wps {
+                            ui.label(RichText::new("WPS").small().color(weak))
+                                .on_hover_text("Wi-Fi Protected Setup is enabled on this AP");
+                        }
+                    });
+                    row.col(|ui| {
+                        let resp = ui.label(text(ap.standards.clone()));
+                        let mut tip = format!("Max legacy rate {} Mb/s", ap.max_legacy_rate);
+                        if let Some(g) = ap.generation {
+                            tip = format!("Wi-Fi {g}  ·  {tip}");
+                        }
+                        resp.on_hover_text(tip);
+                    });
+                    row.col(|ui| {
+                        ui.label(text(format!("{} MHz", ap.width_mhz)));
+                    });
+                    row.col(|ui| {
+                        let s = ap
+                            .seen_ms_ago
+                            .map(|ms| ago(Duration::from_millis(ms.into())))
+                            .unwrap_or_default();
+                        ui.label(text(s));
+                    });
+                });
+            });
+
+        self.sort = sort;
+        self.sort_desc = sort_desc;
+    }
+
+    /// Title row of the history pane; also the whole pane when collapsed.
+    fn history_header(&mut self, ui: &mut Ui) {
+        let iface = self.snap.selected.clone();
+        let (total, in_range) = iface.as_deref().map_or((0, 0), |i| {
+            self.history
+                .for_iface(i)
+                .fold((0, 0), |(t, r), e| (t + 1, r + usize::from(e.in_range)))
+        });
+
+        ui.horizontal(|ui| {
+            let icon = if self.history_open { "⏷" } else { "⏵" };
+            let toggle = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{icon}  Session history"))
+                            .strong()
+                            .size(15.0),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text(if self.history_open { "Hide" } else { "Show" });
+            if toggle.clicked() {
+                self.history_open = !self.history_open;
+            }
+            ui.label(
+                RichText::new(format!(
+                    "{total} APs seen  ·  {in_range} in range  ·  {} out of range",
+                    total - in_range
+                ))
+                .weak(),
+            );
+            if let Some(i) = iface.as_deref()
+                && self.history.is_paused(i)
+            {
+                ui.label(
+                    RichText::new("paused while in monitor mode").color(ui.visuals().warn_fg_color),
+                );
+            }
+            if self.history_open {
+                ui.separator();
+                ui.checkbox(&mut self.history_gone_only, "Only out of range");
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clear = ui
+                    .button("Clear")
+                    .on_hover_text("Forget everything recorded for this interface");
+                if clear.clicked()
+                    && let Some(i) = &iface
+                {
+                    self.history.clear(i);
+                }
+                if let Some((_, wall)) = self.history.started() {
+                    ui.label(
+                        RichText::new(format!("recording since {}", history::clock(wall))).weak(),
+                    );
+                }
+            });
+        });
+    }
+
+    fn history_rows(&self) -> Vec<&Entry> {
+        let Some(iface) = self.snap.selected.as_deref() else {
+            return Vec::new();
+        };
+        let needle = self.filter.trim().to_lowercase();
+        let mut rows: Vec<&Entry> = self
+            .history
+            .for_iface(iface)
+            .filter(|e| !self.history_gone_only || !e.in_range)
+            .filter(|e| self.passes_filter(&e.ap, &needle))
+            .collect();
+
+        let best = |e: &Entry| e.best_dbm.unwrap_or(f32::MIN);
+        let last = |e: &Entry| e.ap.signal_dbm.unwrap_or(f32::MIN);
+        rows.sort_by(|a, b| {
+            let ord = match self.hsort {
+                HistSort::Status => a
+                    .in_range
+                    .cmp(&b.in_range)
+                    .then(a.last_seen_at.cmp(&b.last_seen_at)),
+                HistSort::Ssid => {
+                    a.ap.ssid_display()
+                        .to_lowercase()
+                        .cmp(&b.ap.ssid_display().to_lowercase())
+                }
+                HistSort::Bssid => a.ap.bssid.cmp(&b.ap.bssid),
+                HistSort::Channel => a.ap.channel.cmp(&b.ap.channel),
+                HistSort::Security => a.ap.sec_level.cmp(&b.ap.sec_level),
+                HistSort::Best => best(a).total_cmp(&best(b)),
+                HistSort::Last => last(a).total_cmp(&last(b)),
+                HistSort::FirstSeen => a.first_seen.cmp(&b.first_seen),
+                HistSort::LastSeen => a.last_seen_at.cmp(&b.last_seen_at),
+            };
+            let ord = if self.hsort_desc { ord.reverse() } else { ord };
+            ord.then_with(|| best(b).total_cmp(&best(a)))
+        });
+        rows
+    }
+
+    fn history_table(&mut self, ui: &mut Ui) {
+        let rows = self.history_rows();
+        if rows.is_empty() {
+            ui.add_space(8.0);
+            let msg = if self.history_gone_only {
+                "No access point has gone out of range yet."
+            } else {
+                "Nothing recorded yet."
+            };
+            ui.label(RichText::new(msg).weak());
+            return;
+        }
+
+        let (mut sort, mut sort_desc) = (self.hsort, self.hsort_desc);
+        let weak = ui.visuals().weak_text_color();
+        let ok_green = Color32::from_rgb(0x3c, 0xb3, 0x71);
+        let now = Instant::now();
+        let start = self.history.started().map_or(now, |(at, _)| at);
+
+        TableBuilder::new(ui)
+            .id_salt("history")
+            .striped(true)
+            .resizable(true)
+            .auto_shrink(false)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::initial(82.0))
+            .column(Column::initial(170.0).at_least(80.0).clip(true))
+            .column(Column::initial(135.0))
+            .column(Column::initial(36.0))
+            .column(Column::initial(110.0).clip(true))
+            .column(Column::initial(66.0))
+            .column(Column::initial(66.0))
+            .column(Column::initial(170.0).at_least(60.0))
+            .column(Column::initial(76.0))
+            .column(Column::remainder().at_least(80.0))
+            .header(24.0, |mut header| {
+                for (title, key) in HIST_COLUMNS {
+                    header.col(|ui| {
+                        sort_header(ui, title, key, &mut sort, &mut sort_desc, |k| {
+                            matches!(
+                                k,
+                                HistSort::Status
+                                    | HistSort::Best
+                                    | HistSort::Last
+                                    | HistSort::Security
+                                    | HistSort::FirstSeen
+                                    | HistSort::LastSeen
+                            )
+                        });
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, rows.len(), |mut row| {
+                    let e = rows[row.index()];
+                    let gone = !e.in_range;
+                    let text = |s: String| {
+                        let t = RichText::new(s);
+                        if gone { t.color(weak) } else { t }
+                    };
+                    let dbm = |d: Option<f32>| d.map(|d| format!("{d:.0} dBm")).unwrap_or_default();
+
+                    row.col(|ui| {
+                        if gone {
+                            ui.label(RichText::new("○ Gone").color(weak));
+                        } else {
+                            ui.label(RichText::new("● In range").color(ok_green));
+                        }
+                    });
+                    row.col(|ui| {
+                        let name = match &e.ap.ssid {
+                            Some(s) => text(s.clone()),
+                            None => RichText::new("<hidden>").italics().color(weak),
+                        };
+                        ui.label(name);
+                    });
+                    row.col(|ui| {
+                        ui.label(text(e.ap.bssid_str()).monospace());
+                    });
+                    row.col(|ui| {
+                        let ch = e.ap.channel.map(|c| c.to_string()).unwrap_or_default();
+                        ui.label(text(ch));
+                    });
+                    row.col(|ui| {
+                        let color = if gone {
+                            weak
+                        } else {
+                            security_color(e.ap.sec_level)
+                        };
+                        ui.label(RichText::new(&e.ap.security).color(color));
+                        if e.ap.wps {
+                            ui.label(RichText::new("WPS").small().color(weak));
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(text(dbm(e.best_dbm)).monospace());
+                    });
+                    row.col(|ui| {
+                        ui.label(text(dbm(e.ap.signal_dbm)).monospace());
+                    });
+                    row.col(|ui| {
+                        sparkline(ui, e, start, now);
+                    });
+                    row.col(|ui| {
+                        ui.label(text(history::clock(e.first_seen)));
+                    });
+                    row.col(|ui| {
+                        ui.label(text(format!(
+                            "{}  ({} ago)",
+                            history::clock(e.last_seen),
+                            ago(e.last_seen_at.elapsed())
+                        )));
+                    });
+                });
+            });
+
+        self.hsort = sort;
+        self.hsort_desc = sort_desc;
+    }
+
+    fn handle_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(shot) = &self.shot else { return };
+        match shot.state.load(Ordering::Acquire) {
+            0 if !self.snap.aps.is_empty() && shot.started.elapsed() > shot.delay => {
+                shot.state.store(1, Ordering::Release);
+                let (path, state, ctx2) = (shot.path.clone(), shot.state.clone(), ctx.clone());
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
+                    move |img| {
+                        let rgba: Vec<u8> =
+                            img.pixels().iter().flat_map(|p| p.to_array()).collect();
+                        let [w, h] = img.resolution();
+                        match crate::png::write_rgba(&path, w as u32, h as u32, &rgba) {
+                            Ok(()) => eprintln!("saved screenshot to {}", path.display()),
+                            Err(e) => eprintln!("could not save screenshot: {e}"),
+                        }
+                        state.store(2, Ordering::Release);
+                        ctx2.request_repaint();
+                    },
+                )));
+            }
+            2 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            _ => {}
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+}
+
+impl eframe::App for AlfaApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // Fold in every snapshot (not just the newest), so nothing heard
+        // while the window was hidden is lost from the history.
+        while let Ok(snap) = self.scanner.snapshots.try_recv() {
+            self.history.record(&snap);
+            self.snap = snap;
+            // The worker reports back once the switch (and any prompt) is done.
+            if let (Some((_, asked)), Some(done)) = (self.mode_pending, self.snap.mode.as_ref())
+                && done.at >= asked
+            {
+                self.mode_pending = None;
+            }
+        }
+
+        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        if self.history_open {
+            egui::Panel::bottom("history")
+                .resizable(true)
+                .default_size(300.0)
+                .min_size(140.0)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    self.history_header(ui);
+                    ui.separator();
+                    self.history_table(ui);
+                });
+        } else {
+            egui::Panel::bottom("history_collapsed").show(ui, |ui| {
+                ui.add_space(2.0);
+                self.history_header(ui);
+            });
+        }
+        egui::CentralPanel::default().show(ui, |ui| self.table(ui));
+
+        let ctx = ui.ctx().clone();
+        self.confirm_dialog(&ctx);
+        self.handle_screenshot(&ctx);
+    }
+}
+
+fn quality_bar(ui: &mut Ui, ap: &AccessPoint, stale: bool) {
+    let width = ui.available_width().clamp(60.0, 140.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+
+    let mut fill = rect;
+    fill.set_width(rect.width() * f32::from(ap.quality) / 100.0);
+    let mut color = quality_color(ap.quality);
+    if stale {
+        color = color.gamma_multiply(0.4);
+    }
+    painter.rect_filled(fill, 3.0, color);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{}%", ap.quality),
+        FontId::proportional(11.0),
+        ui.visuals().strong_text_color(),
+    );
+
+    if let Some(dbm) = ap.signal_dbm {
+        resp.on_hover_text(format!("{} ({dbm:.0} dBm)", ap::signal_label(dbm)));
+    }
+}
+
+/// A clickable column title that sets (or flips) the sort order.
+fn sort_header<K: Copy + PartialEq>(
+    ui: &mut Ui,
+    title: &str,
+    key: Option<K>,
+    sort: &mut K,
+    desc: &mut bool,
+    desc_by_default: impl Fn(K) -> bool,
+) {
+    let Some(key) = key else {
+        ui.strong(title);
+        return;
+    };
+    let arrow = match (*sort == key, *desc) {
+        (true, true) => " ⏷",
+        (true, false) => " ⏶",
+        _ => "",
+    };
+    let resp =
+        ui.add(egui::Button::new(RichText::new(format!("{title}{arrow}")).strong()).frame(false));
+    if resp.clicked() {
+        if *sort == key {
+            *desc = !*desc;
+        } else {
+            *sort = key;
+            *desc = desc_by_default(key);
+        }
+    }
+}
+
+/// Signal (as quality %) over the whole session on a shared time axis, so
+/// rows line up: a line breaks where the AP was out of range.
+fn sparkline(ui: &mut Ui, e: &Entry, start: Instant, now: Instant) {
+    let width = ui.available_width().max(40.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+
+    let span = now.saturating_duration_since(start).as_secs_f32().max(1.0);
+    let x = |t: Instant| {
+        let f = t.saturating_duration_since(start).as_secs_f32() / span;
+        rect.left() + 2.0 + (rect.width() - 4.0) * f.clamp(0.0, 1.0)
+    };
+    let y = |dbm: f32| {
+        let q = f32::from(ap::quality_from_dbm(dbm)) / 100.0;
+        rect.bottom() - 2.0 - (rect.height() - 4.0) * q
+    };
+
+    let latest = e.samples.back().map_or(0, |s| ap::quality_from_dbm(s.dbm));
+    let mut color = quality_color(latest);
+    if !e.in_range {
+        color = color.gamma_multiply(0.45);
+    }
+    let draw = |run: &mut Vec<Pos2>| {
+        match run.len() {
+            0 => {}
+            1 => {
+                painter.circle_filled(run[0], 1.8, color);
+            }
+            _ => {
+                painter.add(egui::Shape::line(
+                    std::mem::take(run),
+                    Stroke::new(1.5, color),
+                ));
+            }
+        }
+        run.clear();
+    };
+    let mut run = Vec::new();
+    for s in &e.samples {
+        if s.new_run {
+            draw(&mut run);
+        }
+        run.push(pos2(x(s.at), y(s.dbm)));
+    }
+    draw(&mut run);
+
+    if let (Some(best), Some(avg), Some(worst)) = (e.best_dbm, e.avg_dbm(), e.worst_dbm()) {
+        resp.on_hover_text(format!(
+            "{} readings\nbest {best:.0} dBm  ·  avg {avg:.0} dBm  ·  worst {worst:.0} dBm",
+            e.samples.len()
+        ));
+    }
+}
+
+fn quality_color(q: u8) -> Color32 {
+    match q {
+        75.. => Color32::from_rgb(0x3c, 0xb3, 0x71),
+        50.. => Color32::from_rgb(0x9a, 0xc4, 0x3a),
+        30.. => Color32::from_rgb(0xe8, 0x9a, 0x2c),
+        _ => Color32::from_rgb(0xd9, 0x4c, 0x4c),
+    }
+}
+
+fn security_color(level: SecLevel) -> Color32 {
+    match level {
+        SecLevel::Open => Color32::from_rgb(0xd9, 0x4c, 0x4c),
+        SecLevel::Weak => Color32::from_rgb(0xe8, 0x9a, 0x2c),
+        SecLevel::Good => Color32::from_rgb(0x6f, 0xa8, 0xdc),
+        SecLevel::Strong => Color32::from_rgb(0x3c, 0xb3, 0x71),
+    }
+}
+
+/// Shown instead of the AP table while the card is in monitor mode.
+fn monitor_notice(ui: &mut Ui, iface: &InterfaceInfo) {
+    ui.add_space(40.0);
+    ui.vertical_centered(|ui| {
+        ui.heading(format!("{} is in monitor mode", iface.name));
+        ui.add_space(8.0);
+        ui.label("The card is passively listening to raw 802.11 frames, so it can't scan for access points.");
+        let channel = iface
+            .freq
+            .and_then(ap::channel_from_freq)
+            .map(|c| format!(" (listening on channel {c})"))
+            .unwrap_or_default();
+        ui.label(format!(
+            "Capture with Wireshark, tcpdump or airodump-ng on {}{channel}.",
+            iface.name
+        ));
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "Switch back to Managed in the top bar to list access points again. \
+                 The session history is paused meanwhile.",
+            )
+            .weak(),
+        );
+    });
+}
+
+fn level_color(ui: &Ui, level: Level) -> Color32 {
+    match level {
+        Level::Info => ui.visuals().text_color(),
+        Level::Warn => ui.visuals().warn_fg_color,
+        Level::Error => ui.visuals().error_fg_color,
+    }
+}
+
+fn ago(d: Duration) -> String {
+    match d.as_secs() {
+        0 => "<1 s".into(),
+        s @ 1..=119 => format!("{s} s"),
+        s => format!("{} min", s / 60),
+    }
+}

@@ -1,0 +1,298 @@
+//! Background worker: keeps the interface list and AP list fresh and hands
+//! snapshots to the UI, so netlink calls never block a frame.
+
+use std::collections::HashMap;
+use std::io;
+use std::process::Command as Process;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::ap::AccessPoint;
+use crate::device::{self, InterfaceInfo};
+use crate::mode;
+use crate::nl80211::{IfType, Nl80211};
+
+/// How often the kernel's scan cache is re-read (cheap, no radio activity).
+const REFRESH: Duration = Duration::from_secs(1);
+
+pub enum Command {
+    SelectInterface(String),
+    ScanNow,
+    SetAutoScan(Option<Duration>),
+    /// Switch an interface to managed or monitor mode (may show a password prompt).
+    SetMode {
+        iface: String,
+        mode: IfType,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct Status {
+    pub text: String,
+    pub level: Level,
+    pub at: Instant,
+}
+
+impl Status {
+    fn new(level: Level, text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            level,
+            at: Instant::now(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub interfaces: Vec<InterfaceInfo>,
+    pub selected: Option<String>,
+    pub aps: Vec<AccessPoint>,
+    /// When the AP list was last read from the kernel.
+    pub refreshed: Option<Instant>,
+    /// Outcome of the most recent scan request.
+    pub scan: Option<Status>,
+    /// Outcome of the most recent mode switch.
+    pub mode: Option<Status>,
+    /// A problem reading data (shown instead of the table when set).
+    pub error: Option<String>,
+}
+
+impl Snapshot {
+    pub fn selected_iface(&self) -> Option<&InterfaceInfo> {
+        let name = self.selected.as_deref()?;
+        self.interfaces.iter().find(|i| i.name == name)
+    }
+}
+
+pub struct Handle {
+    pub commands: Sender<Command>,
+    pub snapshots: Receiver<Snapshot>,
+}
+
+/// Start the worker. `on_update` is called after every new snapshot (the UI
+/// passes a repaint request here).
+pub fn spawn(
+    initial_iface: Option<String>,
+    auto_scan: Option<Duration>,
+    on_update: impl Fn() + Send + 'static,
+) -> Handle {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (snap_tx, snap_rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("scanner".into())
+        .spawn(move || {
+            Worker {
+                nl: None,
+                selected: initial_iface,
+                auto_scan,
+                scan_requested: true, // scan once right away
+                last_scan: None,
+                scan: None,
+                pending_mode: None,
+                mode_status: None,
+                modes_by_phy: HashMap::new(),
+            }
+            .run(cmd_rx, snap_tx, on_update)
+        })
+        .expect("spawn scanner thread");
+    Handle {
+        commands: cmd_tx,
+        snapshots: snap_rx,
+    }
+}
+
+struct Worker {
+    nl: Option<Nl80211>,
+    selected: Option<String>,
+    auto_scan: Option<Duration>,
+    scan_requested: bool,
+    last_scan: Option<Instant>,
+    scan: Option<Status>,
+    pending_mode: Option<(String, IfType)>,
+    mode_status: Option<Status>,
+    /// Supported interface modes per phy; hardware facts, so asked once.
+    modes_by_phy: HashMap<u32, Vec<IfType>>,
+}
+
+impl Worker {
+    fn run(mut self, commands: Receiver<Command>, out: Sender<Snapshot>, on_update: impl Fn()) {
+        loop {
+            match commands.recv_timeout(REFRESH) {
+                Ok(cmd) => {
+                    self.apply(cmd);
+                    while let Ok(cmd) = commands.try_recv() {
+                        self.apply(cmd);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return, // UI closed
+            }
+            let snap = self.tick();
+            if out.send(snap).is_err() {
+                return;
+            }
+            on_update();
+        }
+    }
+
+    fn apply(&mut self, cmd: Command) {
+        match cmd {
+            Command::SelectInterface(name) => {
+                self.selected = Some(name);
+                self.scan_requested = true;
+                self.scan = None;
+            }
+            Command::ScanNow => self.scan_requested = true,
+            Command::SetAutoScan(interval) => self.auto_scan = interval,
+            Command::SetMode { iface, mode } => self.pending_mode = Some((iface, mode)),
+        }
+    }
+
+    /// One refresh: interfaces, maybe a scan request, then the cached results.
+    fn tick(&mut self) -> Snapshot {
+        let mut snap = Snapshot::default();
+        if self.nl.is_none() {
+            match Nl80211::connect() {
+                Ok(nl) => self.nl = Some(nl),
+                Err(e) => {
+                    snap.error = Some(format!("Cannot open nl80211: {e}"));
+                    return snap;
+                }
+            }
+        }
+        if let Some((name, mode)) = self.pending_mode.take() {
+            // Blocks until done (including any password prompt); the UI shows
+            // its own "switching" state meanwhile.
+            self.mode_status = Some(match mode::switch(&name, mode) {
+                Ok(msg) => Status::new(Level::Info, msg),
+                Err(msg) => Status::new(Level::Error, msg),
+            });
+            self.scan = None;
+            self.scan_requested = true; // fresh scan once back in managed mode
+        }
+        snap.mode = self.mode_status.clone();
+
+        let nl = self.nl.as_mut().expect("connected above");
+        let interfaces = match nl.interfaces() {
+            Ok(list) => list
+                .iter()
+                .map(|i| {
+                    let mut info = InterfaceInfo::from_nl(i);
+                    info.supported_modes = self
+                        .modes_by_phy
+                        .entry(i.wiphy)
+                        .or_insert_with(|| nl.supported_iftypes(i.wiphy).unwrap_or_default())
+                        .clone();
+                    info
+                })
+                .collect::<Vec<_>>(),
+            Err(e) => {
+                self.nl = None; // reconnect next time
+                snap.error = Some(format!("Cannot list wireless interfaces: {e}"));
+                return snap;
+            }
+        };
+        if !interfaces
+            .iter()
+            .any(|i| Some(&i.name) == self.selected.as_ref())
+        {
+            // First run, or the chosen adapter was unplugged.
+            self.selected = device::pick_default(&interfaces).map(|i| i.name.clone());
+        }
+        snap.interfaces = interfaces;
+        snap.selected = self.selected.clone();
+
+        let Some(iface) = snap.selected_iface().cloned() else {
+            snap.error = Some("No wireless interfaces found. Is the adapter plugged in?".into());
+            return snap;
+        };
+
+        if iface.mode == IfType::Monitor {
+            // No scanning in monitor mode; old cache entries would only mislead.
+            snap.refreshed = Some(Instant::now());
+            return snap;
+        }
+
+        let due = match (self.auto_scan, self.last_scan) {
+            (Some(every), Some(last)) => last.elapsed() >= every,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if self.scan_requested || due {
+            self.scan_requested = false;
+            self.last_scan = Some(Instant::now());
+            self.scan = Some(request_scan(nl, &iface));
+        }
+        snap.scan = self.scan.clone();
+
+        match nl.scan_results(iface.ifindex) {
+            Ok(raw) => {
+                snap.aps = raw.iter().map(AccessPoint::from_raw).collect();
+                snap.refreshed = Some(Instant::now());
+            }
+            Err(e) => snap.error = Some(explain(&iface, "read scan results", &e)),
+        }
+        snap
+    }
+}
+
+fn request_scan(nl: &mut Nl80211, iface: &InterfaceInfo) -> Status {
+    if iface.mode == IfType::Monitor {
+        return Status::new(
+            Level::Warn,
+            "Interface is in monitor mode: switch it to managed mode to scan",
+        );
+    }
+    match nl.trigger_scan(iface.ifindex) {
+        Ok(()) => Status::new(Level::Info, "Active scan started (nl80211)"),
+        Err(e) => match e.raw_os_error() {
+            Some(libc::EBUSY) => Status::new(Level::Info, "A scan is already running"),
+            Some(libc::EPERM) | Some(libc::EACCES) => nm_rescan(&iface.name),
+            _ => Status::new(Level::Error, explain(iface, "start a scan", &e)),
+        },
+    }
+}
+
+/// Without CAP_NET_ADMIN, ask NetworkManager (which runs as root) to scan.
+fn nm_rescan(ifname: &str) -> Status {
+    let out = Process::new("nmcli")
+        .args(["device", "wifi", "rescan", "ifname", ifname])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            Status::new(Level::Info, "Scan requested via NetworkManager")
+        }
+        Ok(o) => {
+            let msg = String::from_utf8_lossy(&o.stderr);
+            let msg = msg
+                .trim()
+                .trim_start_matches("Error: ")
+                .trim_end_matches('.');
+            Status::new(Level::Warn, format!("NetworkManager: {msg}"))
+        }
+        Err(_) => Status::new(
+            Level::Warn,
+            "Showing cached results only: run with CAP_NET_ADMIN (see README) to scan",
+        ),
+    }
+}
+
+fn explain(iface: &InterfaceInfo, what: &str, e: &io::Error) -> String {
+    let hint = match e.raw_os_error() {
+        Some(libc::ENETDOWN) => " (interface is down: `sudo ip link set <if> up`)",
+        Some(libc::EOPNOTSUPP) => " (not supported in this interface mode)",
+        Some(libc::ENODEV) => " (adapter was removed)",
+        _ => "",
+    };
+    let hint = hint.replace("<if>", &iface.name);
+    format!("Could not {what} on {}: {e}{hint}", iface.name)
+}
