@@ -176,6 +176,27 @@ impl History {
 
 /// Local wall-clock time as HH:MM:SS.
 pub fn clock(t: SystemTime) -> String {
+    local(t).map_or("--:--:--".into(), |tm| {
+        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    })
+}
+
+/// Local date and time, e.g. "2026-12-22 13:05:41".
+pub fn date_time(t: SystemTime) -> String {
+    local(t).map_or("----------".into(), |tm| {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    })
+}
+
+fn local(t: SystemTime) -> Option<libc::tm> {
     let secs = t
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as libc::time_t)
@@ -183,9 +204,9 @@ pub fn clock(t: SystemTime) -> String {
     // SAFETY: tm is plain data; localtime_r only writes into it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return "--:--:--".into();
+        return None;
     }
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    Some(tm)
 }
 
 #[cfg(test)]

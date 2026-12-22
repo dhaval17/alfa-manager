@@ -12,12 +12,14 @@ mod card;
 mod card_ui;
 mod details_ui;
 mod device;
+mod export;
 mod frames;
 mod history;
 mod monitor;
 mod monitor_helper;
 mod monitor_ui;
 mod netdev;
+mod netlog;
 mod nl80211;
 mod oui;
 mod png;
@@ -27,6 +29,8 @@ mod scanner;
 mod softap;
 mod softap_helper;
 mod softap_ui;
+mod stats;
+mod stats_ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -45,8 +49,10 @@ OPTIONS:
     -i, --iface <NAME>      Interface to use (default: the Alfa AWUS036H if present)
     -l, --list              Print the access points to the terminal instead of opening a window
         --card              Open the Card settings panel at start
-        --tab <networks|channels>
-                            Start on the Networks list or the Channels view
+        --tab <networks|channels|stats>
+                            Start on the Networks list, the Channels view or Stats
+        --history <session|all-time>
+                            Show this session's history or every network remembered
         --select <BSSID>    Open the details of this access point at start
         --screenshot <FILE> Open the window, save a PNG of it once results are in, then exit
         --screenshot-delay <SECS>
@@ -61,7 +67,8 @@ struct Args {
     screenshot_delay: Duration,
     helper: Option<Vec<String>>,
     card: bool,
-    tab_channels: bool,
+    tab: Option<String>,
+    history_all: bool,
     select: Option<[u8; 6]>,
 }
 
@@ -73,7 +80,8 @@ fn parse_args() -> Result<Args, String> {
         screenshot_delay: Duration::from_secs(4),
         helper: None,
         card: false,
-        tab_channels: false,
+        tab: None,
+        history_all: false,
         select: None,
     };
     let mut it = std::env::args().skip(1);
@@ -88,10 +96,17 @@ fn parse_args() -> Result<Args, String> {
             "-l" | "--list" => args.list = true,
             "--card" => args.card = true,
             "--tab" => {
-                args.tab_channels = match it.next().as_deref() {
-                    Some("channels") => true,
-                    Some("networks") => false,
-                    _ => return Err("--tab needs `networks` or `channels`".into()),
+                let t = it.next().unwrap_or_default();
+                if !["networks", "channels", "stats"].contains(&t.as_str()) {
+                    return Err("--tab needs `networks`, `channels` or `stats`".into());
+                }
+                args.tab = Some(t);
+            }
+            "--history" => {
+                args.history_all = match it.next().as_deref() {
+                    Some("all-time") => true,
+                    Some("session") => false,
+                    _ => return Err("--history needs `session` or `all-time`".into()),
                 }
             }
             "--select" => {
@@ -163,7 +178,8 @@ fn main() -> ExitCode {
         screenshot: args.screenshot,
         screenshot_delay: args.screenshot_delay,
         card_open: args.card,
-        tab_channels: args.tab_channels,
+        tab: args.tab.clone(),
+        history_all: args.history_all,
         select: args.select,
     };
     let result = eframe::run_native(

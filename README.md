@@ -78,7 +78,8 @@ Vendor names come from the IEEE registry your system already has
 ## Session history
 
 The pane under the live table keeps **every AP heard since the app started**, so networks that drop
-out of range don't vanish. Nothing is written to disk: the history ends when you close the app.
+out of range don't vanish. Its **This session** view lives in memory only; for networks remembered
+between runs, see [All-time history](#all-time-history) below.
 
 | Column              | Meaning |
 |---------------------|---------|
@@ -93,6 +94,40 @@ out of range don't vanish. Nothing is written to disk: the history ends when you
 - **Clear** forgets the history for the selected interface. History is kept per interface.
 - The `⏷ Session history` title collapses the pane; drag its top edge to resize it.
 - A hidden AP that revealed its name earlier keeps that name in the history.
+
+## History and data
+
+### All-time history
+
+Switch the history pane to **All time** to see every network ever seen, remembered between runs:
+SSID, BSSID, maker, channel, security, best and last signal, first and last seen (date and time;
+"in range now" when it's around) and **Runs**, the number of app sessions it appeared in.
+
+- Saved to `~/.local/share/alfa-manager/networks.json` (or `$XDG_DATA_HOME/alfa-manager/`), every
+  minute and when you close the app. The file is readable only by you, written atomically, and
+  never leaves your computer. It holds the names and addresses of networks around you.
+- **Forget all...** clears it, on disk too.
+- A damaged file is set aside (`networks.json.broken-<time>`) rather than overwritten.
+- Recorded in managed mode, from the card shown.
+
+### Export
+
+**Export** (top right) saves, as **CSV** (spreadsheets) or **JSON** (scripts), to `~/alfa-exports/`:
+
+| Export | Contents |
+|--------|----------|
+| Networks list (as shown) | The live list with the current filter and sort: SSID, BSSID, maker, channel, frequency, band, signal, quality, security, WPS, standards, width, seen, connected |
+| Session history | Everything heard this session: first/last seen, best/last/average signal, readings; JSON also includes every signal reading (seconds since start, dBm) |
+| All-time networks | Everything remembered, with first/last seen as local time and Unix time, and runs |
+
+The status bar shows where the file went; *Open the exports folder* opens it. Network names with
+commas, quotes or line breaks are quoted properly, and hidden networks export with an empty name.
+
+### Stats
+
+The **Stats** tab (next to Networks and Channels) summarises **Around now**, **This session** or
+**All time**: access points, network names, hidden, open and WPS counts; then security, Wi-Fi
+generation, band, signal (best seen) and top makers as bars, and networks per channel.
 
 The interface picker lists every wireless interface. If the AWUS036H is plugged in it's selected
 automatically (it's recognised by its USB ID plus Alfa's `00:c0:ca` factory MAC prefix).
@@ -121,7 +156,8 @@ cargo build --release
 -i, --iface <NAME>       use this interface instead of auto-detecting the Alfa card
 -l, --list               print the AP list to the terminal (no window), e.g. over SSH
     --card               open the Card settings panel at start
-    --tab <networks|channels>  start on the Networks list or the Channels view
+    --tab <networks|channels|stats>  start on the Networks list, Channels view or Stats
+    --history <session|all-time>   show this session's history or all remembered networks
     --select <BSSID>     open the details of this access point at start
     --screenshot <FILE>  open the window, save a PNG once results are in, then exit
     --screenshot-delay <SECS>  how long to run before that screenshot (default 4)
@@ -339,6 +375,9 @@ src/
   ap_details.rs  full decoding of beacon information elements
   alerts.rs    alert rules, in-app log, desktop notifications
   oui.rs       vendor lookup from the system's IEEE OUI registry
+  netlog.rs    all-time network history, saved between runs
+  export.rs    CSV / JSON export of the list, session and all-time history
+  stats.rs     totals and breakdowns; stats_ui.rs draws the Stats tab
   monitor_ui.rs  monitor view: capture controls, counters, channel bars, AP/client/probe tables
   monitor.rs   capture session (helper process, pcap recording) and frame statistics
   monitor_helper.rs  the root capture helper: packet socket, channel hopping, injection test

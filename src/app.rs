@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Layout, Pos2, RichText, Sense, Stroke, Ui,
@@ -19,13 +19,17 @@ use crate::ap::{self, AccessPoint, SecLevel};
 use crate::card_ui::CardForm;
 use crate::details_ui::{DetailsAction, DetailsView};
 use crate::device::InterfaceInfo;
+use crate::export;
 use crate::history::{self, Entry, History};
 use crate::monitor_ui::MonitorView;
+use crate::netlog::{KnownNet, NetLog};
 use crate::nl80211::IfType;
 use crate::oui;
 use crate::privileged::{self, Action};
 use crate::scanner::{self, Command, Level, Snapshot};
 use crate::softap_ui::SoftApView;
+use crate::stats::Facts;
+use crate::stats_ui::{Scope as StatsScope, StatsView};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey {
@@ -88,7 +92,9 @@ pub struct Options {
     pub screenshot_delay: Duration,
     /// Open the Card settings panel at start.
     pub card_open: bool,
-    pub tab_channels: bool,
+    /// "networks", "channels" or "stats".
+    pub tab: Option<String>,
+    pub history_all: bool,
     pub select: Option<[u8; 6]>,
 }
 
@@ -128,6 +134,14 @@ pub struct AlfaApp {
     twins: HashMap<[u8; 6], TwinFlag>,
     /// Latest alert, shown in the status bar for a while.
     alert_flash: Option<(String, Instant)>,
+    /// Every network ever seen, kept across runs.
+    netlog: NetLog,
+    stats_view: StatsView,
+    hist_scope: HistScope,
+    asort: AllSort,
+    asort_desc: bool,
+    /// Result of the last export (message, is error), for the status bar.
+    export_note: Option<(String, bool, Instant)>,
     /// Changes apply without a password prompt (root or CAP_NET_ADMIN).
     direct: bool,
     shot: Option<Screenshot>,
@@ -143,7 +157,41 @@ enum MonActivity {
 enum MainTab {
     Networks,
     Channels,
+    Stats,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistScope {
+    Session,
+    AllTime,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllSort {
+    Ssid,
+    Bssid,
+    Vendor,
+    Channel,
+    Security,
+    Best,
+    Last,
+    FirstSeen,
+    LastSeen,
+    Runs,
+}
+
+const ALL_COLUMNS: [(&str, Option<AllSort>); 10] = [
+    ("SSID", Some(AllSort::Ssid)),
+    ("BSSID", Some(AllSort::Bssid)),
+    ("Vendor", Some(AllSort::Vendor)),
+    ("Ch", Some(AllSort::Channel)),
+    ("Security", Some(AllSort::Security)),
+    ("Best", Some(AllSort::Best)),
+    ("Last", Some(AllSort::Last)),
+    ("First seen", Some(AllSort::FirstSeen)),
+    ("Last seen", Some(AllSort::LastSeen)),
+    ("Runs", Some(AllSort::Runs)),
+];
 
 const ORANGE: Color32 = Color32::from_rgb(0xe8, 0x9a, 0x2c);
 const RED: Color32 = Color32::from_rgb(0xd9, 0x4c, 0x4c);
@@ -197,10 +245,10 @@ impl AlfaApp {
             monitor: MonitorView::default(),
             softap: SoftApView::default(),
             mon_activity: MonActivity::Capture,
-            main_tab: if opts.tab_channels {
-                MainTab::Channels
-            } else {
-                MainTab::Networks
+            main_tab: match opts.tab.as_deref() {
+                Some("channels") => MainTab::Channels,
+                Some("stats") => MainTab::Stats,
+                _ => MainTab::Networks,
             },
             selected: opts.select,
             details: DetailsView::default(),
@@ -208,6 +256,16 @@ impl AlfaApp {
             alerts: Alerts::default(),
             twins: HashMap::new(),
             alert_flash: None,
+            netlog: NetLog::load_default(),
+            stats_view: StatsView::default(),
+            hist_scope: if opts.history_all {
+                HistScope::AllTime
+            } else {
+                HistScope::Session
+            },
+            asort: AllSort::LastSeen,
+            asort_desc: true,
+            export_note: None,
             direct: privileged::has_net_admin(),
             shot: opts.screenshot.map(|path| Screenshot {
                 path,
@@ -301,6 +359,7 @@ impl AlfaApp {
                 ui.toggle_value(&mut self.card_open, "Card settings")
                     .on_hover_text("TX power, country, MAC address, ad-hoc network, radio status");
                 self.alerts_menu(ui);
+                self.export_menu(ui);
             });
         });
 
@@ -522,6 +581,15 @@ impl AlfaApp {
                 ui.label(format!(
                     "{what}... approve the password prompt if one appears"
                 ));
+            } else if let Some((msg, is_err, at)) = &self.export_note
+                && at.elapsed() < Duration::from_secs(10)
+            {
+                let color = if *is_err {
+                    ui.visuals().error_fg_color
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.label(RichText::new(msg).color(color));
             } else if let Some((msg, at)) = &self.alert_flash
                 && at.elapsed() < Duration::from_secs(10)
             {
@@ -642,6 +710,10 @@ impl AlfaApp {
                 .on_hover_text(
                     "Who uses which frequencies, and the quietest channel for your router",
                 );
+            ui.selectable_value(&mut self.main_tab, MainTab::Stats, "Stats")
+                .on_hover_text(
+                    "Totals and breakdowns: security, Wi-Fi generation, channels, makers",
+                );
             let warn = self
                 .twins
                 .values()
@@ -663,6 +735,17 @@ impl AlfaApp {
                 ui.label(RichText::new("Click a network for details").small().weak());
             }
         });
+        if self.main_tab == MainTab::Stats {
+            let facts = self.stats_facts();
+            let session = self
+                .snap
+                .selected
+                .as_deref()
+                .map_or(0, |i| self.history.for_iface(i).count());
+            let counts = [self.snap.aps.len(), session, self.netlog.len()];
+            self.stats_view.ui(ui, &facts, counts);
+            return;
+        }
         if self.main_tab == MainTab::Channels {
             if let Some(iface) = self.snap.selected_iface().cloned() {
                 let selected = self.selected_ap();
@@ -837,6 +920,252 @@ impl AlfaApp {
         self.selected = bssid;
     }
 
+    /// Networks for the Stats view's current scope.
+    fn stats_facts(&self) -> Vec<Facts> {
+        match self.stats_view.scope {
+            StatsScope::Now => self.snap.aps.iter().map(Facts::from).collect(),
+            StatsScope::Session => self
+                .snap
+                .selected
+                .as_deref()
+                .map(|i| self.history.for_iface(i).map(Facts::from).collect())
+                .unwrap_or_default(),
+            StatsScope::AllTime => self.netlog.nets().map(Facts::from).collect(),
+        }
+    }
+
+    fn alltime_rows(&self) -> Vec<&KnownNet> {
+        let needle = self.filter.trim().to_lowercase();
+        let mut rows: Vec<&KnownNet> = self
+            .netlog
+            .nets()
+            .filter(|n| self.show_hidden || n.ssid.is_some())
+            .filter(|n| {
+                needle.is_empty()
+                    || n.ssid_display().to_lowercase().contains(&needle)
+                    || n.bssid.contains(&needle)
+                    || n.security.to_lowercase().contains(&needle)
+            })
+            .collect();
+        let vendor = |n: &KnownNet| {
+            n.mac()
+                .and_then(|m| oui::vendor(&m))
+                .map(oui::short)
+                .unwrap_or_default()
+        };
+        let best = |n: &KnownNet| n.best_dbm.unwrap_or(f32::MIN);
+        let last = |n: &KnownNet| n.last_dbm.unwrap_or(f32::MIN);
+        rows.sort_by(|a, b| {
+            let ord = match self.asort {
+                AllSort::Ssid => a
+                    .ssid_display()
+                    .to_lowercase()
+                    .cmp(&b.ssid_display().to_lowercase()),
+                AllSort::Bssid => a.bssid.cmp(&b.bssid),
+                AllSort::Vendor => vendor(a).cmp(&vendor(b)),
+                AllSort::Channel => a.channel.cmp(&b.channel),
+                AllSort::Security => a.security.cmp(&b.security),
+                AllSort::Best => best(a).total_cmp(&best(b)),
+                AllSort::Last => last(a).total_cmp(&last(b)),
+                AllSort::FirstSeen => a.first_seen.cmp(&b.first_seen),
+                AllSort::LastSeen => a.last_seen.cmp(&b.last_seen),
+                AllSort::Runs => a.runs.cmp(&b.runs),
+            };
+            let ord = if self.asort_desc { ord.reverse() } else { ord };
+            ord.then_with(|| best(b).total_cmp(&best(a)))
+        });
+        rows
+    }
+
+    fn alltime_table(&mut self, ui: &mut Ui) {
+        let rows = self.alltime_rows();
+        if rows.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Nothing remembered yet: networks appear here as they're seen.")
+                    .weak(),
+            );
+            return;
+        }
+        let (mut sort, mut sort_desc) = (self.asort, self.asort_desc);
+        let weak = ui.visuals().weak_text_color();
+        let here: std::collections::HashSet<[u8; 6]> =
+            self.snap.aps.iter().map(|a| a.bssid).collect();
+        TableBuilder::new(ui)
+            .id_salt("alltime")
+            .striped(true)
+            .resizable(true)
+            .auto_shrink(false)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::initial(170.0).at_least(80.0).clip(true))
+            .column(Column::initial(135.0))
+            .column(Column::initial(90.0).clip(true))
+            .column(Column::initial(36.0))
+            .column(Column::initial(110.0).clip(true))
+            .column(Column::initial(62.0))
+            .column(Column::initial(62.0))
+            .column(Column::initial(140.0))
+            .column(Column::initial(140.0))
+            .column(Column::remainder().at_least(40.0))
+            .header(24.0, |mut header| {
+                for (title, key) in ALL_COLUMNS {
+                    header.col(|ui| {
+                        sort_header(ui, title, key, &mut sort, &mut sort_desc, |k| {
+                            matches!(
+                                k,
+                                AllSort::Best
+                                    | AllSort::Last
+                                    | AllSort::FirstSeen
+                                    | AllSort::LastSeen
+                                    | AllSort::Runs
+                            )
+                        });
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, rows.len(), |mut row| {
+                    let n = rows[row.index()];
+                    let now = n.mac().is_some_and(|m| here.contains(&m));
+                    let text = |s: String| {
+                        let t = RichText::new(s);
+                        if now { t } else { t.color(weak) }
+                    };
+                    let dbm = |d: Option<f32>| d.map(|d| format!("{d:.0} dBm")).unwrap_or_default();
+                    row.col(|ui| {
+                        match &n.ssid {
+                            Some(s) => ui.label(text(s.clone())),
+                            None => ui.label(RichText::new("<hidden>").italics().color(weak)),
+                        };
+                    });
+                    row.col(|ui| {
+                        ui.label(text(n.bssid.clone()).monospace());
+                    });
+                    row.col(|ui| {
+                        let v = n
+                            .mac()
+                            .and_then(|m| oui::vendor(&m))
+                            .map(oui::short)
+                            .unwrap_or_default();
+                        ui.label(text(v));
+                    });
+                    row.col(|ui| {
+                        ui.label(text(n.channel.map_or(String::new(), |c| c.to_string())));
+                    });
+                    row.col(|ui| {
+                        ui.label(text(n.security.clone()));
+                    });
+                    row.col(|ui| {
+                        ui.label(text(dbm(n.best_dbm)).monospace());
+                    });
+                    row.col(|ui| {
+                        ui.label(text(dbm(n.last_dbm)).monospace());
+                    });
+                    row.col(|ui| {
+                        ui.label(text(history::date_time(n.first_seen_time())));
+                    });
+                    row.col(|ui| {
+                        if now {
+                            ui.label(
+                                RichText::new("in range now")
+                                    .color(Color32::from_rgb(0x3c, 0xb3, 0x71)),
+                            );
+                        } else {
+                            ui.label(text(history::date_time(n.last_seen_time())));
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(text(n.runs.to_string()))
+                            .on_hover_text("Number of app runs it was seen in");
+                    });
+                });
+            });
+        self.asort = sort;
+        self.asort_desc = sort_desc;
+    }
+
+    fn export_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button("Export", |ui| {
+            ui.set_min_width(320.0);
+            let mut job: Option<(&str, export::Format)> = None;
+            for (what, title, tip) in [
+                (
+                    "list",
+                    "Networks list (as shown)",
+                    "The live list with the current filter and sort",
+                ),
+                (
+                    "session",
+                    "Session history",
+                    "Everything heard this session; JSON includes every signal reading",
+                ),
+                (
+                    "alltime",
+                    "All-time networks",
+                    "Every network remembered between runs",
+                ),
+            ] {
+                ui.label(RichText::new(title).strong()).on_hover_text(tip);
+                ui.horizontal(|ui| {
+                    if ui.button("CSV").on_hover_text("For spreadsheets").clicked() {
+                        job = Some((what, export::Format::Csv));
+                    }
+                    if ui.button("JSON").on_hover_text("For scripts").clicked() {
+                        job = Some((what, export::Format::Json));
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            ui.separator();
+            if ui.button("Open the exports folder").clicked()
+                && let Ok(dir) = export::exports_dir()
+            {
+                let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                ui.close();
+            }
+            if let Some((what, format)) = job {
+                self.run_export(what, format);
+                ui.close();
+            }
+        });
+    }
+
+    fn run_export(&mut self, what: &str, format: export::Format) {
+        let result = match what {
+            "list" => {
+                let rows = export::list_rows(&self.visible_rows());
+                export::save("list", format, &rows).map(|p| (rows.len(), p))
+            }
+            "session" => {
+                let entries: Vec<&Entry> = self
+                    .snap
+                    .selected
+                    .as_deref()
+                    .map(|i| self.history.for_iface(i).collect())
+                    .unwrap_or_default();
+                let start = self
+                    .history
+                    .started()
+                    .map_or_else(Instant::now, |(at, _)| at);
+                let rows = export::history_rows(&entries, start);
+                export::save("session", format, &rows).map(|p| (rows.len(), p))
+            }
+            _ => {
+                let nets: Vec<&KnownNet> = self.netlog.nets().collect();
+                let rows = export::alltime_rows(&nets);
+                export::save("alltime", format, &rows).map(|p| (rows.len(), p))
+            }
+        };
+        self.export_note = Some(match result {
+            Ok((n, path)) => (
+                format!("Saved {n} networks to {}", path.display()),
+                false,
+                Instant::now(),
+            ),
+            Err(e) => (format!("Export failed: {e}"), true, Instant::now()),
+        });
+    }
+
     fn alerts_menu(&mut self, ui: &mut Ui) {
         let n = self.alerts.log.len();
         let label = if n > 0 {
@@ -924,6 +1253,18 @@ impl AlfaApp {
             if toggle.clicked() {
                 self.history_open = !self.history_open;
             }
+            ui.selectable_value(&mut self.hist_scope, HistScope::Session, "This session");
+            ui.selectable_value(
+                &mut self.hist_scope,
+                HistScope::AllTime,
+                format!("All time ({})", self.netlog.len()),
+            )
+            .on_hover_text("Every network ever seen, remembered between runs");
+            ui.separator();
+            if self.hist_scope == HistScope::AllTime {
+                self.alltime_header(ui);
+                return;
+            }
             ui.label(
                 RichText::new(format!(
                     "{total} APs seen  ·  {in_range} in range  ·  {} out of range",
@@ -999,7 +1340,41 @@ impl AlfaApp {
         rows
     }
 
+    /// The rest of the history title row in "All time" mode.
+    fn alltime_header(&mut self, ui: &mut Ui) {
+        let where_ = self
+            .netlog
+            .path()
+            .map_or("memory only".to_string(), |p| p.display().to_string());
+        ui.label(RichText::new(format!("{} networks remembered", self.netlog.len())).weak())
+            .on_hover_text(format!("Saved in {where_} (every minute and on exit)"));
+        if let Some(p) = &self.netlog.problem {
+            ui.label(RichText::new(p).color(ORANGE));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let n = self.netlog.len();
+            ui.add_enabled_ui(n > 0, |ui| {
+                ui.menu_button("Forget all...", |ui| {
+                    ui.label(format!("Forget all {n} remembered networks, on disk too?"));
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new("Forget all").color(RED)).clicked() {
+                            self.netlog.forget_all();
+                            ui.close();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            ui.close();
+                        }
+                    });
+                });
+            });
+        });
+    }
+
     fn history_table(&mut self, ui: &mut Ui) {
+        if self.hist_scope == HistScope::AllTime {
+            self.alltime_table(ui);
+            return;
+        }
         let rows = self.history_rows();
         if rows.is_empty() {
             ui.add_space(8.0);
@@ -1156,6 +1531,13 @@ impl AlfaApp {
     }
 }
 
+impl Drop for AlfaApp {
+    /// Closing the window saves the all-time history.
+    fn drop(&mut self) {
+        self.netlog.save_now();
+    }
+}
+
 impl eframe::App for AlfaApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         // Fold in every snapshot (not just the newest), so nothing heard
@@ -1181,6 +1563,7 @@ impl eframe::App for AlfaApp {
             && iface.mode == IfType::Station
         {
             self.twins = analysis::twin_flags(&self.snap.aps);
+            self.netlog.record(&self.snap.aps, SystemTime::now());
             let msgs = self
                 .alerts
                 .check(&iface.name, &self.snap.aps, &self.twins, Instant::now());
@@ -1192,6 +1575,8 @@ impl eframe::App for AlfaApp {
                 self.alert_flash = Some((text, Instant::now()));
             }
         }
+
+        self.netlog.save_if_due(Instant::now());
 
         // A capture only makes sense on the selected card while it's in monitor mode.
         if self.monitor.is_running()
