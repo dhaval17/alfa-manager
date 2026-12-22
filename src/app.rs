@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
@@ -12,7 +13,9 @@ use eframe::egui::{
 };
 use egui_extras::{Column, TableBuilder};
 
-use crate::alerts::Alerts;
+use serde::{Deserialize, Serialize};
+
+use crate::alerts::{AlertPrefs, Alerts};
 use crate::analysis::{self, TwinFlag, TwinLevel};
 use crate::analysis_ui::ChannelsView;
 use crate::ap::{self, AccessPoint, SecLevel};
@@ -25,13 +28,16 @@ use crate::monitor_ui::MonitorView;
 use crate::netlog::{KnownNet, NetLog};
 use crate::nl80211::IfType;
 use crate::oui;
+use crate::privacy;
 use crate::privileged::{self, Action};
 use crate::scanner::{self, Command, Level, Snapshot};
-use crate::softap_ui::SoftApView;
+use crate::setup::{self, Step};
+use crate::softap_ui::{SoftApPrefs, SoftApView};
 use crate::stats::Facts;
 use crate::stats_ui::{Scope as StatsScope, StatsView};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum SortKey {
     Ssid,
     Bssid,
@@ -57,7 +63,8 @@ const COLUMNS: [(&str, Option<SortKey>); 10] = [
     ("Seen", Some(SortKey::Seen)),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum HistSort {
     Status,
     Ssid,
@@ -86,7 +93,71 @@ const HIST_COLUMNS: [(&str, Option<HistSort>); 10] = [
 /// Entries the kernel has not heard from for this long are shown dimmed.
 const STALE_MS: u32 = 10_000;
 
+/// Everything remembered between runs (`~/.config/alfa-manager/settings.json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    pub window: Option<[f32; 2]>,
+    pub iface: Option<String>,
+    tab: MainTab,
+    sort: SortKey,
+    sort_desc: bool,
+    hsort: HistSort,
+    hsort_desc: bool,
+    asort: AllSort,
+    asort_desc: bool,
+    history_open: bool,
+    history_gone_only: bool,
+    hist_scope: HistScope,
+    show_hidden: bool,
+    auto_scan: bool,
+    interval_s: u32,
+    card_open: bool,
+    stats_scope: StatsScope,
+    alerts: AlertPrefs,
+    softap: SoftApPrefs,
+    pub privacy: bool,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            window: None,
+            iface: None,
+            tab: MainTab::Networks,
+            sort: SortKey::Signal,
+            sort_desc: true,
+            hsort: HistSort::LastSeen,
+            hsort_desc: true,
+            asort: AllSort::LastSeen,
+            asort_desc: true,
+            history_open: true,
+            history_gone_only: true,
+            hist_scope: HistScope::Session,
+            show_hidden: true,
+            auto_scan: true,
+            interval_s: 10,
+            card_open: false,
+            stats_scope: StatsScope::Now,
+            alerts: AlertPrefs::default(),
+            softap: SoftApPrefs::default(),
+            privacy: false,
+        }
+    }
+}
+
+/// Load the remembered settings (and any problem reading them).
+pub fn load_saved() -> (Saved, Option<String>) {
+    match crate::settings::default_path() {
+        Some(p) => crate::settings::load(&p),
+        None => (Saved::default(), None),
+    }
+}
+
 pub struct Options {
+    /// Remembered settings; the command-line options below override them.
+    pub saved: Saved,
+    pub settings_problem: Option<String>,
     pub iface: Option<String>,
     pub screenshot: Option<PathBuf>,
     pub screenshot_delay: Duration,
@@ -144,6 +215,15 @@ pub struct AlfaApp {
     export_note: Option<(String, bool, Instant)>,
     /// Changes apply without a password prompt (root or CAP_NET_ADMIN).
     direct: bool,
+    /// Last settings written to disk, and when we last compared.
+    saved_last: Saved,
+    saved_checked: Instant,
+    window_size: Option<[f32; 2]>,
+    privacy: bool,
+    settings_problem: Option<String>,
+    /// Password-prompt setup in flight (a pkexec prompt may be open).
+    setup_job: Option<(Step, mpsc::Receiver<Result<(), String>>)>,
+    setup_status: Option<setup::Status>,
     shot: Option<Screenshot>,
 }
 
@@ -153,20 +233,23 @@ enum MonActivity {
     SoftAp,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum MainTab {
     Networks,
     Channels,
     Stats,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum HistScope {
     Session,
     AllTime,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum AllSort {
     Ssid,
     Bssid,
@@ -217,14 +300,15 @@ struct Screenshot {
 
 impl AlfaApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Self {
-        let interval_s = 10;
+        let sv = opts.saved.clone();
+        let interval_s = sv.interval_s.clamp(5, 300);
         let ctx = cc.egui_ctx.clone();
         let scanner = scanner::spawn(
-            opts.iface,
-            Some(Duration::from_secs(interval_s.into())),
+            opts.iface.clone().or(sv.iface.clone()),
+            sv.auto_scan.then(|| Duration::from_secs(interval_s.into())),
             move || ctx.request_repaint(),
         );
-        Self {
+        let mut app = Self {
             scanner,
             snap: Snapshot::default(),
             filter: String::new(),
@@ -240,7 +324,7 @@ impl AlfaApp {
             hsort_desc: true,
             pending: None,
             confirm: None,
-            card_open: opts.card_open,
+            card_open: opts.card_open || sv.card_open,
             card_form: CardForm::default(),
             monitor: MonitorView::default(),
             softap: SoftApView::default(),
@@ -248,7 +332,8 @@ impl AlfaApp {
             main_tab: match opts.tab.as_deref() {
                 Some("channels") => MainTab::Channels,
                 Some("stats") => MainTab::Stats,
-                _ => MainTab::Networks,
+                Some(_) => MainTab::Networks,
+                None => sv.tab,
             },
             selected: opts.select,
             details: DetailsView::default(),
@@ -261,19 +346,88 @@ impl AlfaApp {
             hist_scope: if opts.history_all {
                 HistScope::AllTime
             } else {
-                HistScope::Session
+                sv.hist_scope
             },
-            asort: AllSort::LastSeen,
-            asort_desc: true,
+            asort: sv.asort,
+            asort_desc: sv.asort_desc,
             export_note: None,
             direct: privileged::has_net_admin(),
+            saved_last: sv.clone(),
+            saved_checked: Instant::now(),
+            window_size: sv.window,
+            privacy: sv.privacy,
+            settings_problem: opts.settings_problem.clone(),
+            setup_job: None,
+            setup_status: None,
             shot: opts.screenshot.map(|path| Screenshot {
                 path,
                 started: Instant::now(),
                 delay: opts.screenshot_delay,
                 state: Arc::new(AtomicU8::new(0)),
             }),
+        };
+        app.show_hidden = sv.show_hidden;
+        app.auto_scan = sv.auto_scan;
+        app.interval_s = interval_s;
+        app.sort = sv.sort;
+        app.sort_desc = sv.sort_desc;
+        app.hsort = sv.hsort;
+        app.hsort_desc = sv.hsort_desc;
+        app.history_open = sv.history_open;
+        app.history_gone_only = sv.history_gone_only;
+        app.stats_view.scope = sv.stats_scope;
+        app.alerts.apply_prefs(&sv.alerts);
+        app.softap.apply_prefs(&sv.softap);
+        if let Some(p) = &app.settings_problem {
+            app.export_note = Some((p.clone(), true, Instant::now()));
         }
+        app
+    }
+
+    /// The settings as they stand now.
+    fn current_saved(&self) -> Saved {
+        Saved {
+            window: self.window_size,
+            // While the chosen card is missing, remember it, not the stand-in.
+            iface: self.snap.waiting_for.clone().or(self.snap.selected.clone()),
+            tab: self.main_tab,
+            sort: self.sort,
+            sort_desc: self.sort_desc,
+            hsort: self.hsort,
+            hsort_desc: self.hsort_desc,
+            asort: self.asort,
+            asort_desc: self.asort_desc,
+            history_open: self.history_open,
+            history_gone_only: self.history_gone_only,
+            hist_scope: self.hist_scope,
+            show_hidden: self.show_hidden,
+            auto_scan: self.auto_scan,
+            interval_s: self.interval_s,
+            card_open: self.card_open,
+            stats_scope: self.stats_view.scope,
+            alerts: self.alerts.prefs(),
+            softap: self.softap.prefs(),
+            privacy: self.privacy,
+        }
+    }
+
+    /// Write settings when they changed (checked every couple of seconds).
+    fn save_settings(&mut self, force: bool) {
+        if !force && self.saved_checked.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.saved_checked = Instant::now();
+        let now = self.current_saved();
+        if now == self.saved_last {
+            return;
+        }
+        if let Some(path) = crate::settings::default_path() {
+            match crate::settings::save(&path, &now) {
+                Ok(()) => self.settings_problem = None,
+                Err(e) => self.settings_problem = Some(format!("Couldn't save settings: {e}")),
+            }
+        }
+        self.saved_last = now;
     }
 
     fn send(&self, cmd: Command) {
@@ -290,7 +444,7 @@ impl AlfaApp {
             let current = self
                 .snap
                 .selected_iface()
-                .map(|i| i.label())
+                .map(|i| privacy::scrub(&i.label()))
                 .unwrap_or_else(|| "none".into());
             let mut chosen = None;
             egui::ComboBox::from_id_salt("iface")
@@ -299,7 +453,11 @@ impl AlfaApp {
                 .show_ui(ui, |ui| {
                     for iface in &self.snap.interfaces {
                         let selected = self.snap.selected.as_ref() == Some(&iface.name);
-                        if ui.selectable_label(selected, iface.label()).clicked() && !selected {
+                        if ui
+                            .selectable_label(selected, privacy::scrub(&iface.label()))
+                            .clicked()
+                            && !selected
+                        {
                             chosen = Some(iface.name.clone());
                         }
                     }
@@ -347,19 +505,25 @@ impl AlfaApp {
             if let Some(missing) = &self.snap.waiting_for {
                 ui.label(
                     RichText::new(format!(
-                        "⚠ {missing} disconnected (unplugged or USB reset): showing another card until it's back"
+                        "⚠ {} disconnected (unplugged or USB reset): showing another card until it's back",
+                        privacy::scrub(missing)
                     ))
                     .small()
                     .color(ORANGE),
                 );
             } else if let Some(iface) = self.snap.selected_iface() {
-                ui.label(RichText::new(iface.details()).small().weak());
+                ui.label(RichText::new(privacy::scrub(&iface.details())).small().weak());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.app_menu(ui);
                 ui.toggle_value(&mut self.card_open, "Card settings")
                     .on_hover_text("TX power, country, MAC address, ad-hoc network, radio status");
                 self.alerts_menu(ui);
                 self.export_menu(ui);
+                ui.toggle_value(&mut self.privacy, "Privacy").on_hover_text(
+                    "Hide network names and addresses on screen, for screenshots and \
+                     screen-sharing. Exports and saved history stay real.",
+                );
             });
         });
 
@@ -525,9 +689,9 @@ impl AlfaApp {
         let (title, body) = (c.title.clone(), c.body.clone());
         let resp = egui::Modal::new(egui::Id::unique("confirm_action")).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.heading(&title);
+            ui.heading(privacy::scrub(&title));
             ui.add_space(8.0);
-            ui.label(&body);
+            ui.label(privacy::scrub(&body));
             ui.add_space(12.0);
             let mut choice = None;
             ui.horizontal(|ui| {
@@ -593,7 +757,7 @@ impl AlfaApp {
             } else if let Some((msg, at)) = &self.alert_flash
                 && at.elapsed() < Duration::from_secs(10)
             {
-                ui.label(RichText::new(format!("🔔 {msg}")).color(ORANGE));
+                ui.label(RichText::new(format!("🔔 {}", privacy::scrub(msg))).color(ORANGE));
             } else if let Some(st) = [self.snap.scan.as_ref(), self.snap.card.as_ref()]
                 .into_iter()
                 .flatten()
@@ -601,7 +765,7 @@ impl AlfaApp {
             {
                 // Whichever happened last: a scan request or a card change.
                 let color = level_color(ui, st.level);
-                ui.label(RichText::new(&st.text).color(color));
+                ui.label(RichText::new(privacy::scrub(&st.text)).color(color));
                 ui.label(RichText::new(format!("({} ago)", ago(st.at.elapsed()))).weak());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -811,7 +975,7 @@ impl AlfaApp {
                                 .on_hover_text("Connected");
                         }
                         let name = match &ap.ssid {
-                            Some(s) => text(s.clone()),
+                            Some(s) => text(privacy::ssid(s)),
                             None => RichText::new("<hidden>").italics().color(weak),
                         };
                         let name = if ap.associated { name.strong() } else { name };
@@ -822,11 +986,11 @@ impl AlfaApp {
                                 TwinLevel::Note => ("ℹ", weak),
                             };
                             ui.label(RichText::new(sym).color(color))
-                                .on_hover_text(&t.reason);
+                                .on_hover_text(privacy::scrub(&t.reason));
                         }
                     });
                     row.col(|ui| {
-                        ui.label(text(ap.bssid_str()).monospace());
+                        ui.label(text(privacy::mac(&ap.bssid)).monospace());
                     });
                     row.col(|ui| {
                         let v = vendor_short(ap);
@@ -1034,12 +1198,15 @@ impl AlfaApp {
                     let dbm = |d: Option<f32>| d.map(|d| format!("{d:.0} dBm")).unwrap_or_default();
                     row.col(|ui| {
                         match &n.ssid {
-                            Some(s) => ui.label(text(s.clone())),
+                            Some(s) => ui.label(text(privacy::ssid(s))),
                             None => ui.label(RichText::new("<hidden>").italics().color(weak)),
                         };
                     });
                     row.col(|ui| {
-                        ui.label(text(n.bssid.clone()).monospace());
+                        let shown = n
+                            .mac()
+                            .map_or_else(|| n.bssid.clone(), |m| privacy::mac(&m));
+                        ui.label(text(shown).monospace());
                     });
                     row.col(|ui| {
                         let v = n
@@ -1082,6 +1249,175 @@ impl AlfaApp {
             });
         self.asort = sort;
         self.asort_desc = sort_desc;
+    }
+
+    /// App menu: password prompts, privacy mode, where settings live.
+    fn app_menu(&mut self, ui: &mut Ui) {
+        let r = ui.menu_button("⚙ App", |ui| {
+            ui.set_min_width(380.0);
+            ui.set_max_width(420.0);
+            let st = *self.setup_status.get_or_insert_with(setup::status);
+            let busy = self.setup_job.as_ref().map(|(s, _)| *s);
+            let mut run: Option<Step> = None;
+            let green = Color32::from_rgb(60, 170, 90);
+
+            ui.label(RichText::new("Password prompt").strong());
+            if st.is_root {
+                ui.label("Running as root: nothing asks for a password.");
+            } else {
+                match st.prompt {
+                    setup::Prompt::Standard => {
+                        ui.label("Standard prompt: shows a raw command and asks every time.");
+                    }
+                    setup::Prompt::Installed => {
+                        ui.label(
+                            RichText::new(
+                                "✔ Says what Alfa Manager wants and remembers your \
+                                 password for a few minutes.",
+                            )
+                            .color(green),
+                        );
+                    }
+                    setup::Prompt::Outdated => {
+                        ui.label(
+                            RichText::new(
+                                "Set up for a different build (rebuilt?): using the \
+                                 standard prompt until you update it.",
+                            )
+                            .color(ORANGE),
+                        );
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(busy.is_none(), |ui| {
+                        let install_tip = format!(
+                            "Installs a root-owned copy of this program at {} and a \
+                             polkit policy for it. Asks for your password once.",
+                            setup::HELPER_PATH
+                        );
+                        match st.prompt {
+                            setup::Prompt::Standard => {
+                                if ui
+                                    .button("Set up nicer prompt")
+                                    .on_hover_text(install_tip)
+                                    .clicked()
+                                {
+                                    run = Some(Step::InstallPrompt);
+                                }
+                            }
+                            setup::Prompt::Installed | setup::Prompt::Outdated => {
+                                if st.prompt == setup::Prompt::Outdated
+                                    && ui.button("Update").on_hover_text(install_tip).clicked()
+                                {
+                                    run = Some(Step::InstallPrompt);
+                                }
+                                if ui
+                                    .button("Remove")
+                                    .on_hover_text("Back to the standard prompt")
+                                    .clicked()
+                                {
+                                    run = Some(Step::RemovePrompt);
+                                }
+                            }
+                        }
+                    });
+                });
+
+                ui.separator();
+                ui.label(RichText::new("Skip the prompt for card changes and captures").strong());
+                let (text, color) = match st.caps {
+                    setup::Caps::None => (
+                        "Not set up: they ask for your password.",
+                        ui.visuals().text_color(),
+                    ),
+                    setup::Caps::NeedsRestart => {
+                        ("Granted: restart Alfa Manager to use it.", ORANGE)
+                    }
+                    setup::Caps::Active => (
+                        "✔ No password needed. The soft AP still asks: it needs full root.",
+                        green,
+                    ),
+                    setup::Caps::Partial => (
+                        "Granted, but not working here (is the folder mounted nosuid?).",
+                        ORANGE,
+                    ),
+                };
+                ui.label(RichText::new(text).color(color));
+                ui.add_enabled_ui(busy.is_none(), |ui| {
+                    if st.caps == setup::Caps::None {
+                        if ui
+                            .button("Grant capabilities")
+                            .on_hover_text(
+                                "Gives this program CAP_NET_ADMIN and CAP_NET_RAW (setcap). \
+                                 Anyone who can run it can then change Wi-Fi cards and \
+                                 capture without a password. Rebuilding removes it.",
+                            )
+                            .clicked()
+                        {
+                            run = Some(Step::GrantCaps);
+                        }
+                    } else if ui.button("Remove capabilities").clicked() {
+                        run = Some(Step::RemoveCaps);
+                    }
+                });
+            }
+            if let Some(step) = busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(match step {
+                        Step::InstallPrompt | Step::GrantCaps => {
+                            "Waiting for your password in the system prompt…"
+                        }
+                        _ => "Removing… (the system prompt may ask for your password)",
+                    });
+                });
+            }
+
+            ui.separator();
+            ui.checkbox(&mut self.privacy, "Privacy mode").on_hover_text(
+                "Hide network names and addresses on screen. Exports and saved history stay real.",
+            );
+            if let Some(p) = &self.settings_problem {
+                ui.label(RichText::new(p).color(ORANGE).small());
+            }
+            ui.label(
+                RichText::new("Settings are remembered in ~/.config/alfa-manager/settings.json")
+                    .small()
+                    .weak(),
+            );
+            if let Some(step) = run {
+                let (tx, rx) = mpsc::channel();
+                let ctx = ui.ctx().clone();
+                thread::spawn(move || {
+                    let _ = tx.send(setup::run(step));
+                    ctx.request_repaint();
+                });
+                self.setup_job = Some((step, rx));
+            }
+        });
+        r.response.on_hover_text("Password prompts, privacy mode");
+        // Look again next time the menu opens.
+        if r.inner.is_none() && self.setup_job.is_none() {
+            self.setup_status = None;
+        }
+    }
+
+    fn poll_setup(&mut self) {
+        let Some((step, rx)) = &self.setup_job else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Setup stopped unexpectedly".into()),
+        };
+        let note = match result {
+            Ok(()) => (step.done_message().to_string(), false),
+            Err(e) => (e, true),
+        };
+        self.export_note = Some((note.0, note.1, Instant::now()));
+        self.setup_job = None;
+        self.setup_status = None;
     }
 
     fn export_menu(&mut self, ui: &mut Ui) {
@@ -1192,8 +1528,8 @@ impl AlfaApp {
             let mut remove = None;
             for (bssid, w) in &self.alerts.watched {
                 ui.horizontal(|ui| {
-                    ui.label(&w.name);
-                    ui.label(RichText::new(ap::format_mac(bssid)).monospace().weak());
+                    ui.label(privacy::ssid(&w.name));
+                    ui.label(RichText::new(privacy::mac(bssid)).monospace().weak());
                     if let Some(m) = w.min_dbm {
                         ui.label(RichText::new(format!("alert below {m} dBm")).weak());
                     }
@@ -1223,7 +1559,7 @@ impl AlfaApp {
                         ui.label(RichText::new("Nothing yet.").weak());
                     }
                     for (t, msg) in &self.alerts.log {
-                        ui.label(format!("{}  {msg}", history::clock(*t)));
+                        ui.label(format!("{}  {}", history::clock(*t), privacy::scrub(msg)));
                     }
                 });
         });
@@ -1449,13 +1785,13 @@ impl AlfaApp {
                     });
                     row.col(|ui| {
                         let name = match &e.ap.ssid {
-                            Some(s) => text(s.clone()),
+                            Some(s) => text(privacy::ssid(s)),
                             None => RichText::new("<hidden>").italics().color(weak),
                         };
                         ui.label(name);
                     });
                     row.col(|ui| {
-                        ui.label(text(e.ap.bssid_str()).monospace());
+                        ui.label(text(privacy::mac(&e.ap.bssid)).monospace());
                     });
                     row.col(|ui| {
                         let ch = e.ap.channel.map(|c| c.to_string()).unwrap_or_default();
@@ -1532,9 +1868,13 @@ impl AlfaApp {
 }
 
 impl Drop for AlfaApp {
-    /// Closing the window saves the all-time history.
+    /// Closing the window saves the all-time history and the settings.
     fn drop(&mut self) {
         self.netlog.save_now();
+        // Screenshot runs are throwaway: don't let them change your settings.
+        if self.shot.is_none() {
+            self.save_settings(true);
+        }
     }
 }
 
@@ -1564,6 +1904,7 @@ impl eframe::App for AlfaApp {
         {
             self.twins = analysis::twin_flags(&self.snap.aps);
             self.netlog.record(&self.snap.aps, SystemTime::now());
+            privacy::learn(self.snap.aps.iter().filter_map(|a| a.ssid.as_deref()));
             let msgs = self
                 .alerts
                 .check(&iface.name, &self.snap.aps, &self.twins, Instant::now());
@@ -1577,6 +1918,17 @@ impl eframe::App for AlfaApp {
         }
 
         self.netlog.save_if_due(Instant::now());
+        privacy::set(self.privacy);
+        self.poll_setup();
+        // In points, like the size the window is opened with. (The window's
+        // position isn't known on Wayland, so only the size is kept.)
+        let size = ui.ctx().input(|i| i.viewport_rect().size());
+        if size.x >= 100.0 && size.y >= 100.0 {
+            self.window_size = Some([size.x.round(), size.y.round()]);
+        }
+        if self.shot.is_none() {
+            self.save_settings(false);
+        }
 
         // A capture only makes sense on the selected card while it's in monitor mode.
         if self.monitor.is_running()
@@ -1796,7 +2148,11 @@ fn security_color(level: SecLevel) -> Color32 {
 fn mode_notice(ui: &mut Ui, iface: &InterfaceInfo) {
     ui.add_space(40.0);
     ui.vertical_centered(|ui| {
-        ui.heading(format!("{} is in {} mode", iface.name, iface.mode.as_str()));
+        ui.heading(format!(
+            "{} is in {} mode",
+            privacy::scrub(&iface.name),
+            iface.mode.as_str()
+        ));
         ui.add_space(8.0);
         if iface.mode == IfType::AdHoc {
             ui.label("Join or create an ad-hoc network in Card settings (top right).");
@@ -1824,5 +2180,38 @@ fn ago(d: Duration) -> String {
         0 => "<1 s".into(),
         s @ 1..=119 => format!("{s} s"),
         s => format!("{} min", s / 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_settings_roundtrip_and_tolerate_old_files() {
+        let mut s = Saved {
+            tab: MainTab::Stats,
+            sort: SortKey::Channel,
+            interval_s: 30,
+            privacy: true,
+            ..Saved::default()
+        };
+        s.softap.name = "lab".into();
+        s.alerts.watched.push(crate::alerts::WatchPref {
+            bssid: "02:00:00:00:00:01".into(),
+            name: "test".into(),
+            min_dbm: Some(-70),
+        });
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Saved>(&json).unwrap(), s);
+
+        // Older or hand-edited file: missing fields take defaults, unknown
+        // ones are ignored.
+        let old: Saved =
+            serde_json::from_str(r#"{"interval_s": 20, "from_the_future": 1}"#).unwrap();
+        assert_eq!(old.interval_s, 20);
+        assert_eq!(old.tab, MainTab::Networks);
+        assert!(old.history_gone_only);
+        assert!(old.softap.approval, "approval stays on by default");
     }
 }

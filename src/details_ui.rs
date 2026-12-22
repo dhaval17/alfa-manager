@@ -14,6 +14,7 @@ use crate::ap::{AccessPoint, quality_from_dbm, signal_label};
 use crate::ap_details;
 use crate::history::Entry;
 use crate::oui;
+use crate::privacy;
 
 const GREEN: Color32 = Color32::from_rgb(0x3c, 0xb3, 0x71);
 const ORANGE: Color32 = Color32::from_rgb(0xe8, 0x9a, 0x2c);
@@ -57,7 +58,7 @@ impl DetailsView {
         let mut actions = Vec::new();
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.heading(ap.ssid_display());
+            ui.heading(privacy::ssid_opt(ap.ssid.as_deref()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("✕").on_hover_text("Close").clicked() {
                     actions.push(DetailsAction::Close);
@@ -66,7 +67,7 @@ impl DetailsView {
         });
         let maker = oui::vendor(&ap.bssid).map(oui::short).unwrap_or_default();
         ui.label(
-            RichText::new(format!("{}  {maker}", ap.bssid_str()))
+            RichText::new(format!("{}  {maker}", privacy::mac(&ap.bssid)))
                 .monospace()
                 .weak(),
         );
@@ -85,7 +86,7 @@ impl DetailsView {
                 .inner_margin(6.0)
                 .show(ui, |ui| {
                     ui.label(RichText::new(head).color(color).strong());
-                    ui.label(&t.reason);
+                    ui.label(privacy::scrub(&t.reason));
                 });
         }
 
@@ -160,7 +161,7 @@ impl DetailsView {
                                 .show(ui, |ui| {
                                     for (k, v) in &section.rows {
                                         ui.label(RichText::new(k).weak());
-                                        ui.add(egui::Label::new(v).wrap());
+                                        ui.add(egui::Label::new(privacy::scrub(v)).wrap());
                                         ui.end_row();
                                     }
                                 });

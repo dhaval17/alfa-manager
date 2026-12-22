@@ -8,11 +8,12 @@ use std::time::{Duration, SystemTime};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
 
-use crate::ap::{channel_from_freq, format_mac};
+use crate::ap::channel_from_freq;
 use crate::device::InterfaceInfo;
 use crate::frames;
 use crate::history;
 use crate::oui;
+use crate::privacy;
 use crate::softap::{DevState, Device, SoftAp, State, Tracker};
 use crate::softap_helper::Cmd;
 
@@ -25,6 +26,22 @@ enum Tab {
     Attempting,
     Past,
     Blocked,
+}
+
+/// Soft AP setup, as remembered between runs.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SoftApPrefs {
+    pub name: String,
+    pub freq: u32,
+    pub share: bool,
+    pub approval: bool,
+}
+
+impl Default for SoftApPrefs {
+    fn default() -> Self {
+        SoftApView::default().prefs()
+    }
 }
 
 pub struct SoftApView {
@@ -90,6 +107,22 @@ impl SoftApView {
         self.ap.as_ref().is_some_and(SoftAp::is_live)
     }
 
+    pub fn prefs(&self) -> SoftApPrefs {
+        SoftApPrefs {
+            name: self.name.clone(),
+            freq: self.freq,
+            share: self.share,
+            approval: self.approval,
+        }
+    }
+
+    pub fn apply_prefs(&mut self, p: &SoftApPrefs) {
+        self.name = p.name.clone();
+        self.freq = p.freq;
+        self.share = p.share;
+        self.approval = p.approval;
+    }
+
     /// Stop broadcasting (the helper undoes its changes and exits).
     pub fn stop(&mut self) {
         if let Some(ap) = self.ap.take() {
@@ -121,7 +154,7 @@ impl SoftApView {
         let v = snapshot(ap);
         match &v.state {
             State::Starting => {
-                ui.heading(format!("Soft AP on {}", iface.name));
+                ui.heading(format!("Soft AP on {}", privacy::scrub(&iface.name)));
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Starting... approve the password prompt if one appears.");
@@ -146,7 +179,7 @@ impl SoftApView {
         nearby: &HashSet<String>,
         busy: Option<&str>,
     ) {
-        ui.heading(format!("Soft AP on {}", iface.name));
+        ui.heading(format!("Soft AP on {}", privacy::scrub(&iface.name)));
         ui.label("Host an open Wi-Fi network from the Alfa card, for testing and labs.");
         ui.add_space(6.0);
         egui::Frame::new()
@@ -278,7 +311,7 @@ impl SoftApView {
             } else {
                 ui.visuals().text_color()
             };
-            ui.label(RichText::new(msg).color(color));
+            ui.label(RichText::new(privacy::scrub(msg)).color(color));
         }
 
         let past = self.saved.past();
@@ -304,7 +337,7 @@ impl SoftApView {
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("●").color(GREEN).size(18.0));
-            ui.heading(format!("Broadcasting \"{}\"", ap.ssid));
+            ui.heading(format!("Broadcasting \"{}\"", privacy::ssid(&ap.ssid)));
             ui.separator();
             if ui.button("■ Stop").clicked() {
                 stop = true;
@@ -316,7 +349,7 @@ impl SoftApView {
                 "Channel {}  ·  gateway {}  ·  BSSID {}  ·  up {}:{:02}",
                 channel_from_freq(ap.freq).unwrap_or(0),
                 v.gateway.as_deref().unwrap_or("?"),
-                v.bssid.map(|b| format_mac(&b)).unwrap_or_default(),
+                v.bssid.map(|b| privacy::mac(&b)).unwrap_or_default(),
                 secs / 60,
                 secs % 60
             ))
@@ -376,7 +409,7 @@ impl SoftApView {
             }
         });
         if let Some(w) = &v.warning {
-            ui.label(RichText::new(w).color(ORANGE));
+            ui.label(RichText::new(privacy::scrub(w)).color(ORANGE));
         }
         if let Some((pcap, _)) = &v.debug_files {
             ui.label(
@@ -464,7 +497,7 @@ impl SoftApView {
                             ui.label(RichText::new("Nothing yet.").weak());
                         }
                         for (t, msg) in &v.log {
-                            ui.label(format!("{}  {msg}", history::clock(*t)));
+                            ui.label(format!("{}  {}", history::clock(*t), privacy::scrub(msg)));
                         }
                     });
             });
@@ -542,8 +575,8 @@ fn device_table(
         body.rows(24.0, list.len(), |mut row| {
             let d = &list[row.index()];
             row.col(|ui| {
-                let name = ui.label(d.name());
-                let mut tip = format_mac(&d.mac);
+                let name = ui.label(shown_name(d));
+                let mut tip = privacy::mac(&d.mac);
                 if let Some(v) = oui::vendor(&d.mac) {
                     tip.push_str(&format!("\n{v}"));
                 }
@@ -559,7 +592,7 @@ fn device_table(
                 }
                 name.on_hover_text(tip);
                 ui.label(
-                    RichText::new(format_mac(&d.mac))
+                    RichText::new(privacy::mac(&d.mac))
                         .monospace()
                         .small()
                         .color(weak),
@@ -627,8 +660,8 @@ fn pending_panel(ui: &mut Ui, list: &[Device], cmds: &mut Vec<Cmd>) {
                 .show(ui, |ui| {
                     for d in list {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(d.name()).strong());
-                            let mut sub = format_mac(&d.mac);
+                            ui.label(RichText::new(shown_name(d)).strong());
+                            let mut sub = privacy::mac(&d.mac);
                             if frames::is_local(&d.mac) {
                                 sub.push_str("  (private MAC)");
                             }
@@ -674,6 +707,14 @@ fn pending_panel(ui: &mut Ui, list: &[Device], cmds: &mut Vec<Cmd>) {
                     }
                 });
         });
+}
+
+/// A device's name as shown (aliased in privacy mode).
+fn shown_name(d: &Device) -> String {
+    match &d.hostname {
+        Some(h) => privacy::host(h),
+        None => privacy::scrub(&d.name()),
+    }
 }
 
 fn status_text(d: &Device, tab: Tab) -> String {

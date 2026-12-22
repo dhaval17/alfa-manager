@@ -23,9 +23,12 @@ mod netlog;
 mod nl80211;
 mod oui;
 mod png;
+mod privacy;
 mod privileged;
 mod rawio;
 mod scanner;
+mod settings;
+mod setup;
 mod softap;
 mod softap_helper;
 mod softap_ui;
@@ -48,6 +51,7 @@ USAGE:
 OPTIONS:
     -i, --iface <NAME>      Interface to use (default: the Alfa AWUS036H if present)
     -l, --list              Print the access points to the terminal instead of opening a window
+        --json              With --list: print JSON instead (for scripts)
         --card              Open the Card settings panel at start
         --tab <networks|channels|stats>
                             Start on the Networks list, the Channels view or Stats
@@ -63,6 +67,7 @@ OPTIONS:
 struct Args {
     iface: Option<String>,
     list: bool,
+    json: bool,
     screenshot: Option<PathBuf>,
     screenshot_delay: Duration,
     helper: Option<Vec<String>>,
@@ -76,6 +81,7 @@ fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         iface: None,
         list: false,
+        json: false,
         screenshot: None,
         screenshot_delay: Duration::from_secs(4),
         helper: None,
@@ -94,6 +100,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "-i" | "--iface" => args.iface = Some(it.next().ok_or("--iface needs a name")?),
             "-l" | "--list" => args.list = true,
+            "--json" => args.json = true,
             "--card" => args.card = true,
             "--tab" => {
                 let t = it.next().unwrap_or_default();
@@ -158,22 +165,34 @@ fn main() -> ExitCode {
         if helper_args.first().is_some_and(|c| c == "softap") {
             return softap_helper::run(&helper_args[1..]);
         }
+        if helper_args.first().is_some_and(|c| c == "setup") {
+            return setup::helper_main(&helper_args[1..]);
+        }
         return privileged::helper_main(helper_args);
     }
+    setup::note_start();
     oui::preload();
     if args.list {
-        return list(args.iface);
+        return list(args.iface, args.json);
     }
 
+    // Screenshot runs read the settings but never write them.
+    let (saved, settings_problem) = app::load_saved();
+    let size = saved
+        .window
+        .filter(|[w, h]| *w >= 760.0 && *h >= 480.0 && *w < 10_000.0 && *h < 10_000.0)
+        .unwrap_or([1180.0, 800.0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Alfa Manager")
             .with_app_id("alfa-manager")
-            .with_inner_size([1180.0, 800.0])
+            .with_inner_size(size)
             .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
     };
     let opts = app::Options {
+        saved,
+        settings_problem,
         iface: args.iface,
         screenshot: args.screenshot,
         screenshot_delay: args.screenshot_delay,
@@ -197,7 +216,7 @@ fn main() -> ExitCode {
 }
 
 /// `--list`: request one scan, wait for it, print a table.
-fn list(iface: Option<String>) -> ExitCode {
+fn list(iface: Option<String>, json: bool) -> ExitCode {
     let handle = scanner::spawn(iface, None, || {});
     // The worker scans once on start; give the radio time to sweep 2.4 GHz.
     let mut snap = scanner::Snapshot::default();
@@ -211,6 +230,9 @@ fn list(iface: Option<String>) -> ExitCode {
     if let Some(err) = &snap.error {
         eprintln!("{err}");
         return ExitCode::FAILURE;
+    }
+    if json {
+        return list_json(snap);
     }
     if let Some(iface) = snap.selected_iface() {
         println!("{}  ·  {}", iface.label(), iface.details());
@@ -264,6 +286,55 @@ fn list(iface: Option<String>) -> ExitCode {
         println!("{tag} {}: {}", ap::format_mac(bssid), t.reason);
     }
     ExitCode::SUCCESS
+}
+
+/// `--list --json`: one JSON document on stdout.
+fn list_json(snap: scanner::Snapshot) -> ExitCode {
+    let mut aps = snap.aps.clone();
+    aps.sort_by(|a, b| {
+        let key = |x: &ap::AccessPoint| x.signal_dbm.unwrap_or(f32::MIN);
+        key(b).total_cmp(&key(a))
+    });
+    let refs: Vec<&ap::AccessPoint> = aps.iter().collect();
+    let warnings: Vec<serde_json::Value> = analysis::twin_flags(&aps)
+        .iter()
+        .map(|(bssid, t)| {
+            serde_json::json!({
+                "bssid": ap::format_mac(bssid),
+                "level": match t.level {
+                    analysis::TwinLevel::Warn => "possible-evil-twin",
+                    analysis::TwinLevel::Note => "different-maker",
+                },
+                "reason": t.reason,
+            })
+        })
+        .collect();
+    let interface = snap.selected_iface().map(|i| {
+        serde_json::json!({
+            "name": i.name,
+            "driver": i.driver,
+            "mac": i.mac_str(),
+            "mode": i.mode.as_str(),
+            "alfa_awus036h": i.is_alfa_awus036h(),
+        })
+    });
+    let doc = serde_json::json!({
+        "interface": interface,
+        "country": snap.reg.as_ref().map(|r| r.alpha2.clone()),
+        "scan": snap.scan.as_ref().map(|s| s.text.clone()),
+        "networks": export::list_rows(&refs),
+        "warnings": warnings,
+    });
+    match serde_json::to_string_pretty(&doc) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {

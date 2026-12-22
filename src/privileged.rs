@@ -286,7 +286,8 @@ fn is_permission_error(e: &io::Error) -> bool {
 }
 
 fn run_helper(action: &Action) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Can't locate own binary: {e}"))?;
+    let exe =
+        crate::setup::pkexec_program().map_err(|e| format!("Can't locate own binary: {e}"))?;
     let out = Command::new("pkexec")
         .arg(&exe)
         .arg("--helper")

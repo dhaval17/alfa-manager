@@ -9,6 +9,7 @@ use egui_extras::{Column, TableBuilder};
 use crate::analysis::{self, ChannelScore};
 use crate::ap::{AccessPoint, channel_from_freq};
 use crate::device::InterfaceInfo;
+use crate::privacy;
 
 const DBM_TOP: f32 = -20.0;
 const DBM_BOTTOM: f32 = -100.0;
@@ -43,7 +44,10 @@ impl ChannelsView {
             if let Some(own) = selected.and_then(|a| a.ssid.clone()) {
                 ui.checkbox(
                     &mut self.ignore_selected,
-                    format!("Advise for my network \"{own}\" (leave it out of the count)"),
+                    format!(
+                        "Advise for my network \"{}\" (leave it out of the count)",
+                        privacy::ssid(&own)
+                    ),
                 );
             } else {
                 ui.label(
@@ -213,7 +217,7 @@ fn chart(
         painter.text(
             pos2(x(mid), y(dbm) - 2.0),
             Align2::CENTER_BOTTOM,
-            ap.ssid_display(),
+            privacy::ssid_opt(ap.ssid.as_deref()),
             FontId::proportional(if is_sel { 12.0 } else { 10.0 }),
             color,
         );
@@ -243,7 +247,7 @@ fn chart(
                 ui.label(format!(
                     "{}  {}  ch {}  {} MHz wide",
                     a.signal_dbm.map_or("?".into(), |d| format!("{d:.0} dBm")),
-                    a.ssid_display(),
+                    privacy::ssid_opt(a.ssid.as_deref()),
                     a.channel.unwrap_or(0),
                     a.width_mhz
                 ));

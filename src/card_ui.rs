@@ -4,10 +4,11 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 
-use crate::ap::{channel_from_freq, format_mac};
+use crate::ap::channel_from_freq;
 use crate::device::InterfaceInfo;
 use crate::netdev;
 use crate::nl80211::{IfType, RRF_DFS, RRF_NO_IR, RRF_NO_OFDM, RegDomain, RegRule};
+use crate::privacy;
 use crate::privileged::{self, Action, MAX_TXPOWER_DBM};
 
 const GREEN: Color32 = Color32::from_rgb(0x3c, 0xb3, 0x71);
@@ -65,7 +66,7 @@ impl CardForm {
 
         ui.add_space(6.0);
         ui.heading("Card settings");
-        ui.label(RichText::new(iface.label()).weak());
+        ui.label(RichText::new(privacy::scrub(&iface.label())).weak());
         ui.add_space(4.0);
 
         egui::CollapsingHeader::new("Status")
@@ -160,8 +161,8 @@ impl CardForm {
                 };
                 row(ui, "Mode", mode);
                 let network = match (&iface.ssid, iface.mode) {
-                    (Some(s), IfType::AdHoc) => format!("ad-hoc \"{s}\""),
-                    (Some(s), _) => format!("connected to \"{s}\""),
+                    (Some(s), IfType::AdHoc) => format!("ad-hoc \"{}\"", privacy::ssid(s)),
+                    (Some(s), _) => format!("connected to \"{}\"", privacy::ssid(s)),
                     (None, _) => "not connected".into(),
                 };
                 row(ui, "Network", network);
@@ -174,6 +175,10 @@ impl CardForm {
                     "Changes",
                     if direct {
                         "apply directly (app has CAP_NET_ADMIN)".into()
+                    } else if crate::setup::pkexec_program()
+                        .is_ok_and(|p| p.as_os_str() == crate::setup::HELPER_PATH)
+                    {
+                        "ask for your password (remembered for a few minutes)".into()
                     } else {
                         "ask for your password (pkexec)".to_string()
                     },
@@ -291,11 +296,11 @@ impl CardForm {
         } else {
             "factory"
         };
-        ui.label(format!("Now {}  ({tag})", iface.mac_str()));
+        ui.label(format!("Now {}  ({tag})", privacy::mac(&iface.mac)));
         if let Some(p) = iface.perm_mac
             && iface.mac_changed()
         {
-            ui.label(RichText::new(format!("Factory {}", format_mac(&p))).weak());
+            ui.label(RichText::new(format!("Factory {}", privacy::mac(&p))).weak());
         }
 
         ui.horizontal(|ui| {
@@ -326,6 +331,7 @@ impl CardForm {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.mac_input)
+                    .password(privacy::is_on())
                     .hint_text("02:11:22:33:44:55")
                     .desired_width(172.0)
                     .font(egui::TextStyle::Monospace),
@@ -383,7 +389,7 @@ impl CardForm {
         }
         match &iface.ssid {
             Some(s) => {
-                ui.label(RichText::new(format!("Joined \"{s}\"")).color(GREEN));
+                ui.label(RichText::new(format!("Joined \"{}\"", privacy::ssid(s))).color(GREEN));
             }
             None => {
                 ui.label("Not in an ad-hoc network yet.");

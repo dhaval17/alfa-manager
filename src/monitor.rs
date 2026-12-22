@@ -309,12 +309,11 @@ impl Session {
     /// Start capturing on a monitor-mode interface. Returns at once; the
     /// password prompt (if any) and the capture run in the background.
     pub fn start(ifname: &str) -> io::Result<Self> {
-        let exe = std::env::current_exe()?;
         let mut cmd = if has_capture_caps() {
-            Command::new(&exe)
+            Command::new(std::env::current_exe()?)
         } else {
             let mut c = Command::new("pkexec");
-            c.arg(&exe);
+            c.arg(crate::setup::pkexec_program()?);
             c
         };
         let mut child = cmd

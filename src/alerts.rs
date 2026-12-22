@@ -16,6 +16,35 @@ const BASELINE: Duration = Duration::from_secs(30);
 const HYSTERESIS_DB: i32 = 3;
 const LOG_LEN: usize = 100;
 
+/// Alert settings and watched networks, as remembered between runs.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AlertPrefs {
+    pub new_networks: bool,
+    pub twins: bool,
+    pub desktop: bool,
+    pub watched: Vec<WatchPref>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WatchPref {
+    pub bssid: String,
+    pub name: String,
+    pub min_dbm: Option<i32>,
+}
+
+impl Default for AlertPrefs {
+    fn default() -> Self {
+        let a = Alerts::default();
+        Self {
+            new_networks: a.new_networks,
+            twins: a.twins,
+            desktop: a.desktop,
+            watched: Vec::new(),
+        }
+    }
+}
+
 pub struct Watch {
     pub name: String,
     /// Alert when the signal drops below this (dBm).
@@ -60,6 +89,42 @@ impl Alerts {
             in_range: None,
             weak: false,
         });
+    }
+
+    pub fn prefs(&self) -> AlertPrefs {
+        AlertPrefs {
+            new_networks: self.new_networks,
+            twins: self.twins,
+            desktop: self.desktop,
+            watched: self
+                .watched
+                .iter()
+                .map(|(b, w)| WatchPref {
+                    bssid: crate::ap::format_mac(b),
+                    name: w.name.clone(),
+                    min_dbm: w.min_dbm,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn apply_prefs(&mut self, p: &AlertPrefs) {
+        self.new_networks = p.new_networks;
+        self.twins = p.twins;
+        self.desktop = p.desktop;
+        for w in &p.watched {
+            if let Some(mac) = crate::netdev::parse_mac(&w.bssid) {
+                self.watched.insert(
+                    mac,
+                    Watch {
+                        name: w.name.clone(),
+                        min_dbm: w.min_dbm,
+                        in_range: None,
+                        weak: false,
+                    },
+                );
+            }
+        }
     }
 
     pub fn unwatch(&mut self, bssid: &[u8; 6]) {
@@ -172,6 +237,8 @@ pub(crate) fn notify(msgs: &[String]) {
             )
         }
     };
+    // They pop up over whatever is on screen: honour privacy mode.
+    let (title, body) = (crate::privacy::scrub(&title), crate::privacy::scrub(&body));
     // Waited on in a thread, so no zombie processes and no UI stall.
     let _ = thread::Builder::new().name("notify".into()).spawn(move || {
         let _ = Command::new("notify-send")

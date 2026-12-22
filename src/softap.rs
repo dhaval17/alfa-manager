@@ -428,15 +428,14 @@ impl SoftAp {
         debug: bool,
     ) -> std::io::Result<Self> {
         let debug_files = if debug { Some(debug_paths()?) } else { None };
-        let exe = std::env::current_exe()?;
         // Needs real root: dnsmasq binds the DHCP port and IP forwarding is
         // a root-owned setting, which file capabilities can't reach.
         // SAFETY: plain syscall.
         let mut cmd = if unsafe { libc::geteuid() } == 0 {
-            Command::new(&exe)
+            Command::new(std::env::current_exe()?)
         } else {
             let mut c = Command::new("pkexec");
-            c.arg(&exe);
+            c.arg(crate::setup::pkexec_program()?);
             c
         };
         let mut child = cmd

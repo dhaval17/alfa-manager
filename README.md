@@ -155,6 +155,7 @@ cargo build --release
 ```text
 -i, --iface <NAME>       use this interface instead of auto-detecting the Alfa card
 -l, --list               print the AP list to the terminal (no window), e.g. over SSH
+    --json               with --list: print JSON instead, for scripts
     --card               open the Card settings panel at start
     --tab <networks|channels|stats>  start on the Networks list, Channels view or Stats
     --history <session|all-time>   show this session's history or all remembered networks
@@ -162,6 +163,51 @@ cargo build --release
     --screenshot <FILE>  open the window, save a PNG once results are in, then exit
     --screenshot-delay <SECS>  how long to run before that screenshot (default 4)
 ```
+
+`--list --json` prints one JSON document: the interface (`name`, `driver`, `mac`, `mode`,
+`alfa_awus036h`), `country`, `scan` (how the scan was done), `networks` (the same fields as the
+Export menu's JSON, strongest first) and `warnings` (possible evil twins), e.g.
+
+```bash
+./target/release/alfa-manager --list --json | jq -r '.networks[] | "\(.signal_dbm) \(.ssid)"'
+```
+
+## Settings and privacy
+
+The app remembers its settings between runs in `~/.config/alfa-manager/settings.json` (or under
+`$XDG_CONFIG_HOME`): window size, the card you picked, the open tab, sort orders, history
+options, auto-scan and its interval, the Card settings panel, the Stats range, alert settings
+and watched networks, and the soft AP setup (name, channel, internet sharing, approval). It's
+saved a couple of seconds after a change and when you close the window. Command-line options
+override it for that run; `--screenshot` runs read it but never change it. Delete the file to go
+back to the defaults (a damaged file is set aside and reported, not overwritten).
+
+**Privacy mode** (*Privacy* in the top bar, also in the **⚙ App** menu) is for screenshots and
+screen-sharing. On screen, network names become stable aliases ("Network 3"), device names
+become "Device 2", and MAC addresses keep only the maker part (`00:11:22:••:••:••`). That
+includes interface names such as `wlx…` that contain a MAC, and text in the status bar, alerts,
+desktop notifications and logs. The MAC address field in Card settings is hidden like a
+password. Only the screen changes: exports, the saved history and `--list` stay real.
+
+## Fewer password prompts
+
+The **⚙ App** menu (top right) can set up two things. Each asks for your password once, through
+the standard prompt; **Remove** undoes it the same way.
+
+- **Set up nicer prompt.** Installs a root-owned copy of the program at
+  `/usr/local/libexec/alfa-manager/alfa-manager-helper` and a polkit policy for it
+  (`/usr/share/polkit-1/actions/local.alfa-manager.helper.policy`). The prompt then says
+  *Alfa Manager wants to change the Wi-Fi card, capture on it, or run its lab network* instead of
+  showing a raw command, and your password is remembered for a few minutes (polkit's
+  `auth_admin_keep`). The copy is root-owned because polkit recognises the program by its path
+  alone: a copy you could write to would let any program running as you swap it and get root
+  while your password is remembered. The app uses the copy only while it matches the running
+  build byte for byte; after a rebuild it goes back to the standard prompt and the menu offers
+  **Update**. The remembered password never covers this setup itself.
+- **Grant capabilities.** Runs `setcap cap_net_admin,cap_net_raw+ep` on the program (see below),
+  so card changes and captures need no password at all after a restart. Anyone who can run the
+  binary can then change Wi-Fi cards, and rebuilding removes it. The **soft AP still asks**: it
+  needs full root (DHCP port, IP forwarding, firewall).
 
 ## How scanning works (and why it doesn't need root)
 
@@ -179,9 +225,9 @@ give the binary these capabilities instead of running the GUI as root:
 sudo setcap cap_net_admin,cap_net_raw+ep target/release/alfa-manager
 ```
 
-Rebuilding replaces the binary, so run `setcap` again after each `cargo build`.
-`cap_net_admin` also lets every card change below apply without a password prompt, and
-`cap_net_raw` lets monitor-mode captures start without one.
+Rebuilding replaces the binary, so run `setcap` again after each `cargo build` (or use
+**Grant capabilities** in the **⚙ App** menu). `cap_net_admin` also lets every card change below
+apply without a password prompt, and `cap_net_raw` lets monitor-mode captures start without one.
 
 ## Monitor and ad-hoc mode
 
@@ -366,8 +412,12 @@ The AWUS036H is 2.4 GHz-only, 802.11b/g. The in-kernel `rtl8187` driver supports
 
 ```text
 src/
-  main.rs      CLI flags, window setup, --list output
-  app.rs       egui UI: toolbar, AP table, session history pane, status bar
+  main.rs      CLI flags, window setup, --list output (text or JSON)
+  app.rs       egui UI: toolbar, AP table, session history pane, status bar, App menu,
+               remembered settings
+  settings.rs  settings file: load (tolerant of old or damaged files), atomic save
+  privacy.rs   privacy mode: aliases for names, masked MACs, scrubbing of free text
+  setup.rs     password-prompt setup: polkit policy + root-owned helper copy, setcap
   card_ui.rs   Card settings side panel (status, TX power, country, MAC, ad-hoc)
   analysis_ui.rs  Channels view: congestion chart and channel advice
   details_ui.rs  network detail panel: signal chart, finder, watch, decoded beacon

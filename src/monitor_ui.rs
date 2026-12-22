@@ -12,6 +12,7 @@ use crate::device::InterfaceInfo;
 use crate::frames::{self, Mac};
 use crate::monitor::{Client, Counters, InjectResult, MonAp, Session, State};
 use crate::monitor_helper::Cmd;
+use crate::privacy;
 
 const GREEN: Color32 = Color32::from_rgb(0x3c, 0xb3, 0x71);
 const ORANGE: Color32 = Color32::from_rgb(0xe8, 0x9a, 0x2c);
@@ -100,7 +101,7 @@ impl MonitorView {
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.heading(format!("Monitor mode on {}", iface.name));
+            ui.heading(format!("Monitor mode on {}", privacy::scrub(&iface.name)));
             ui.separator();
             if self.session.is_none() {
                 let start = ui
@@ -157,7 +158,7 @@ impl MonitorView {
 
         self.controls(ui, &view, &channels);
         if let Some(w) = &view.warning {
-            ui.label(RichText::new(w).color(ORANGE));
+            ui.label(RichText::new(privacy::scrub(w)).color(ORANGE));
         }
         ui.add_space(4.0);
         counters_row(ui, &view);
@@ -193,7 +194,7 @@ impl MonitorView {
             } else {
                 ui.visuals().text_color()
             };
-            ui.label(RichText::new(msg).color(color));
+            ui.label(RichText::new(privacy::scrub(msg)).color(color));
         }
         if let Some(p) = &self.last_file {
             ui.horizontal(|ui| {
@@ -321,7 +322,7 @@ impl MonitorView {
             } else {
                 ui.visuals().text_color()
             };
-            ui.label(RichText::new(msg).color(color));
+            ui.label(RichText::new(privacy::scrub(msg)).color(color));
         }
     }
 }
@@ -555,20 +556,20 @@ fn ap_table(ui: &mut Ui, v: &View, needle: &str) {
                 let a = rows[row.index()];
                 row.col(|ui| match &a.ssid {
                     Some(s) if a.revealed => {
-                        ui.label(s);
+                        ui.label(privacy::ssid(s));
                         ui.label(RichText::new("revealed").small().color(ORANGE)).on_hover_text(
                             "Hidden in beacons; learned from a probe response or a device joining it",
                         );
                     }
                     Some(s) => {
-                        ui.label(s);
+                        ui.label(privacy::ssid(s));
                     }
                     None => {
                         ui.label(RichText::new("<hidden>").italics().color(weak));
                     }
                 });
                 row.col(|ui| {
-                    ui.monospace(format_mac(&a.bssid));
+                    ui.monospace(privacy::mac(&a.bssid));
                 });
                 row.col(|ui| {
                     ui.label(a.channel.map_or(String::new(), |c| c.to_string()));
@@ -669,7 +670,7 @@ fn client_table(ui: &mut Ui, v: &View, needle: &str, probes_only: bool) {
         body.rows(22.0, rows.len(), |mut row| {
             let c = rows[row.index()];
             row.col(|ui| {
-                ui.monospace(format_mac(&c.mac));
+                ui.monospace(privacy::mac(&c.mac));
                 if frames::is_local(&c.mac) {
                     ui.label(RichText::new("random").small().color(weak))
                         .on_hover_text(
@@ -678,7 +679,12 @@ fn client_table(ui: &mut Ui, v: &View, needle: &str, probes_only: bool) {
                         );
                 }
             });
-            let probed = c.probed.iter().cloned().collect::<Vec<_>>().join(", ");
+            let probed = c
+                .probed
+                .iter()
+                .map(|s| privacy::ssid(s))
+                .collect::<Vec<_>>()
+                .join(", ");
             if probes_only {
                 row.col(|ui| {
                     ui.label(&probed);
@@ -689,7 +695,8 @@ fn client_table(ui: &mut Ui, v: &View, needle: &str, probes_only: bool) {
             } else {
                 row.col(|ui| match c.bssid {
                     Some(b) => {
-                        let name = ssid_of(&b).unwrap_or_else(|| format_mac(&b));
+                        let name =
+                            ssid_of(&b).map_or_else(|| privacy::mac(&b), |s| privacy::ssid(&s));
                         ui.label(name);
                     }
                     None => {

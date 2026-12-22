@@ -7,7 +7,8 @@ use crate::stats::{self, Facts, Stats};
 
 const ACCENT: Color32 = Color32::from_rgb(0x6f, 0xa8, 0xdc);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Scope {
     Now,
     Session,
